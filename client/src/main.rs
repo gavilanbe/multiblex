@@ -213,41 +213,109 @@ fn finish_color(d: f32, along: f32) -> RGB {
 /// Texels per world unit in the baked top-down track texture. Higher = crisper
 /// road edges and kerbs once the Mode 7 sampler magnifies nearby ground.
 const TEX_SCALE: usize = 3;
-const TEX_W: usize = GAME_W as usize * TEX_SCALE;
-const TEX_H: usize = GAME_H as usize * TEX_SCALE;
 
-fn build_track_pixels(track: &Track) -> Vec<RGB> {
-    let mut buf = vec![RGB(0, 0, 0); TEX_W * TEX_H];
+/// Baked top-down texture of a circuit, sized to its world (tracks now define
+/// their own world dimensions — Colossus lives in 240×120).
+struct TrackTex {
+    w: usize,
+    h: usize,
+    world_w: f32,
+    world_h: f32,
+    px: Vec<RGB>,
+}
+
+fn build_track_pixels(track: &Track) -> TrackTex {
+    let tw = (track.world_w as usize) * TEX_SCALE;
+    let th = (track.world_h as usize) * TEX_SCALE;
     let total = track.total_length();
-    for y in 0..TEX_H {
-        for x in 0..TEX_W {
-            let p = Vec2::new(
-                (x as f32 + 0.5) / TEX_SCALE as f32,
-                (y as f32 + 0.5) / TEX_SCALE as f32,
-            );
-            let (d, along) = track.info(p);
-            let surface = if d <= track.road_half {
-                Surface::Road
-            } else if d <= track.edge_half {
-                Surface::Edge
-            } else {
-                Surface::Grass
-            };
-            let mut color = match surface {
-                Surface::Grass => grass_color(x as i32, y as i32),
-                Surface::Edge => edge_color(x as i32, y as i32, along),
-                Surface::Road => road_color(x as i32, y as i32, d, along),
-            };
-            if surface == Surface::Road {
-                let line_a = along.rem_euclid(total);
-                if line_a < 1.6 {
-                    color = finish_color(d, line_a);
+
+    // Distance-field rasterization: instead of querying the nearest centerline
+    // segment for every texel (O(texels × segments) — a ~300 ms hitch on the
+    // Colossus), walk each segment and stamp only the texels within road reach
+    // of it, keeping the smallest distance. Untouched texels are grass.
+    let mut dbuf = vec![f32::MAX; tw * th];
+    let mut abuf = vec![0.0f32; tw * th];
+    let pad = track.edge_half + 1.0;
+    let ts = TEX_SCALE as f32;
+    let n = track.pts.len();
+    for i in 0..n {
+        let a = track.pts[i];
+        let b = track.pts[(i + 1) % n];
+        let x0 = (((a.x.min(b.x) - pad) * ts).floor().max(0.0)) as usize;
+        let x1 = ((((a.x.max(b.x) + pad) * ts).ceil()) as usize).min(tw - 1);
+        let y0 = (((a.y.min(b.y) - pad) * ts).floor().max(0.0)) as usize;
+        let y1 = ((((a.y.max(b.y) + pad) * ts).ceil()) as usize).min(th - 1);
+        let abx = b.x - a.x;
+        let aby = b.y - a.y;
+        let seg2 = (abx * abx + aby * aby).max(1e-6);
+        for y in y0..=y1 {
+            let wy = (y as f32 + 0.5) / ts;
+            for x in x0..=x1 {
+                let wx = (x as f32 + 0.5) / ts;
+                let t = ((((wx - a.x) * abx) + ((wy - a.y) * aby)) / seg2).clamp(0.0, 1.0);
+                let dx = wx - (a.x + abx * t);
+                let dy = wy - (a.y + aby * t);
+                let d = (dx * dx + dy * dy).sqrt();
+                let idx = y * tw + x;
+                if d < dbuf[idx] {
+                    dbuf[idx] = d;
+                    abuf[idx] = track.cum[i] + t * (track.cum[i + 1] - track.cum[i]);
                 }
             }
-            buf[y * TEX_W + x] = color;
         }
     }
-    buf
+
+    let mut buf = vec![RGB(0, 0, 0); tw * th];
+    for y in 0..th {
+        for x in 0..tw {
+            let idx = y * tw + x;
+            let d = dbuf[idx];
+            let along = abuf[idx];
+            buf[idx] = if d <= track.road_half {
+                let line_a = along.rem_euclid(total);
+                if line_a < 1.6 {
+                    finish_color(d, line_a)
+                } else {
+                    road_color(x as i32, y as i32, d, along)
+                }
+            } else if d <= track.edge_half {
+                edge_color(x as i32, y as i32, along)
+            } else {
+                grass_color(x as i32, y as i32)
+            };
+        }
+    }
+    TrackTex {
+        w: tw,
+        h: th,
+        world_w: track.world_w,
+        world_h: track.world_h,
+        px: buf,
+    }
+}
+
+// Cached minimap road/kerb mask (the per-pixel nearest-centerline query is far
+// too hot to run every frame on a 700-segment circuit).
+const MM_MASK_W: i32 = 96;
+const MM_MASK_H: i32 = 44;
+
+fn build_minimap_mask(track: &Track) -> Vec<u8> {
+    let mut m = vec![0u8; (MM_MASK_W * MM_MASK_H) as usize];
+    for my in 0..MM_MASK_H {
+        for mx in 0..MM_MASK_W {
+            let wx = (mx as f32 + 0.5) * track.world_w / MM_MASK_W as f32;
+            let wy = (my as f32 + 0.5) * track.world_h / MM_MASK_H as f32;
+            let (d, _) = track.info(Vec2::new(wx, wy));
+            m[(my * MM_MASK_W + mx) as usize] = if d <= track.road_half {
+                1
+            } else if d <= track.edge_half {
+                2
+            } else {
+                0
+            };
+        }
+    }
+    m
 }
 
 // -------- Camera (Mode 7) --------
@@ -514,29 +582,29 @@ impl PixelCanvas {
         self.pixels[(y * self.w + x) as usize]
     }
 
-    fn sample_track_bilinear(track: &[RGB], wx: f32, wy: f32) -> RGB {
+    fn sample_track_bilinear(tex: &TrackTex, wx: f32, wy: f32) -> RGB {
         // World → texel coords, bilinear with edge clamping.
         let tx = wx * TEX_SCALE as f32 - 0.5;
         let ty = wy * TEX_SCALE as f32 - 0.5;
-        let max_x = (TEX_W as i32 - 1).max(0);
-        let max_y = (TEX_H as i32 - 1).max(0);
+        let max_x = (tex.w as i32 - 1).max(0);
+        let max_y = (tex.h as i32 - 1).max(0);
         let ix = (tx.floor() as i32).clamp(0, max_x);
         let iy = (ty.floor() as i32).clamp(0, max_y);
         let ix1 = (ix + 1).min(max_x);
         let iy1 = (iy + 1).min(max_y);
         let fx = (tx - ix as f32).clamp(0.0, 1.0);
         let fy = (ty - iy as f32).clamp(0.0, 1.0);
-        let c00 = track[iy as usize * TEX_W + ix as usize];
-        let c10 = track[iy as usize * TEX_W + ix1 as usize];
-        let c01 = track[iy1 as usize * TEX_W + ix as usize];
-        let c11 = track[iy1 as usize * TEX_W + ix1 as usize];
+        let c00 = tex.px[iy as usize * tex.w + ix as usize];
+        let c10 = tex.px[iy as usize * tex.w + ix1 as usize];
+        let c01 = tex.px[iy1 as usize * tex.w + ix as usize];
+        let c11 = tex.px[iy1 as usize * tex.w + ix1 as usize];
         let top = c00.mix(c10, fx);
         let bot = c01.mix(c11, fx);
         top.mix(bot, fy)
     }
 
     /// Render the ground plane in Mode 7 perspective + the sky above the horizon.
-    fn render_mode7(&mut self, track: &[RGB], cam: &Camera) {
+    fn render_mode7(&mut self, tex: &TrackTex, cam: &Camera) {
         let w = cam.screen_w;
         let h = cam.screen_h;
         let horizon = cam.horizon_y as i32;
@@ -588,11 +656,12 @@ impl PixelCanvas {
                 let xc = (sx as f32 - half_w) * inv_focal;
                 let wx = cam.pos.x + z * c - xc * s;
                 let wy = cam.pos.y + z * s + xc * c;
-                let base = if wx < -0.5 || wy < -0.5 || wx >= GAME_W + 0.5 || wy >= GAME_H + 0.5 {
+                let base = if wx < -0.5 || wy < -0.5 || wx >= tex.world_w + 0.5 || wy >= tex.world_h + 0.5
+                {
                     off_map()
                 } else {
                     // Bilinear filter softens distance shimmer.
-                    Self::sample_track_bilinear(track, wx, wy)
+                    Self::sample_track_bilinear(tex, wx, wy)
                 };
                 let lit = base.mix(fog_color(), fog);
                 self.put(sx, sy, lit);
@@ -1247,7 +1316,15 @@ impl PixelCanvas {
         self.draw_text(label_x, y - 2 * hs, "KMH", RGB(180, 200, 230), Some(RGB(10, 10, 20)), hs);
     }
 
-    fn draw_minimap(&mut self, track: &Track, karts: &[Kart], you: Option<u32>, boxes: &[ItemBox], time: f32) {
+    fn draw_minimap(
+        &mut self,
+        track: &Track,
+        mask: &[u8],
+        karts: &[Kart],
+        you: Option<u32>,
+        boxes: &[ItemBox],
+        time: f32,
+    ) {
         let mm_w = (self.w / 4).clamp(30, 72);
         let mm_h = mm_w * 7 / 15;
         let mm_x = self.w - mm_w - 2;
@@ -1259,18 +1336,16 @@ impl PixelCanvas {
         let inner_y = mm_y + 1;
         let inner_w = mm_w - 2;
         let inner_h = mm_h - 2;
-        let sx_scale = GAME_W / inner_w as f32;
-        let sy_scale = GAME_H / inner_h as f32;
+        let sx_scale = track.world_w / inner_w as f32;
+        let sy_scale = track.world_h / inner_h as f32;
         for my in 0..inner_h {
             for mx in 0..inner_w {
-                let wx = (mx as f32 + 0.5) * sx_scale;
-                let wy = (my as f32 + 0.5) * sy_scale;
-                let p = Vec2::new(wx, wy);
-                let (d, _) = track.info(p);
-                if d <= track.road_half {
-                    self.put(inner_x + mx, inner_y + my, RGB(190, 175, 140));
-                } else if d <= track.edge_half {
-                    self.put(inner_x + mx, inner_y + my, RGB(225, 90, 90));
+                let sx = (mx * MM_MASK_W / inner_w).clamp(0, MM_MASK_W - 1);
+                let sy = (my * MM_MASK_H / inner_h).clamp(0, MM_MASK_H - 1);
+                match mask[(sy * MM_MASK_W + sx) as usize] {
+                    1 => self.put(inner_x + mx, inner_y + my, RGB(190, 175, 140)),
+                    2 => self.put(inner_x + mx, inner_y + my, RGB(225, 90, 90)),
+                    _ => {}
                 }
             }
         }
@@ -1827,6 +1902,7 @@ async fn run_app(
     let mut current_track = TrackId::default();
     let mut track = Track::from_id(current_track);
     let mut track_pixels = build_track_pixels(&track);
+    let mut minimap_mask = build_minimap_mask(&track);
     let mut input = Input::new(enhanced_keys);
 
     let mut last_input_send = Instant::now();
@@ -1996,6 +2072,7 @@ async fn run_app(
             current_track = snap.track;
             track = Track::from_id(current_track);
             track_pixels = build_track_pixels(&track);
+            minimap_mask = build_minimap_mask(&track);
         }
 
         // --- Client-side prediction of the local kart. ---
@@ -2308,7 +2385,7 @@ async fn run_app(
                     canvas.draw_speed_bar(shown_speed.abs(), 32.0);
                     canvas.draw_lap_times(&me.lap_times);
                 }
-                canvas.draw_minimap(&track, &display_karts, snap.you, &snap.item_boxes, snap.time);
+                canvas.draw_minimap(&track, &minimap_mask, &display_karts, snap.you, &snap.item_boxes, snap.time);
             }
 
             // Race-state visuals drawn into the canvas (above everything else).
@@ -2380,6 +2457,7 @@ fn ghost_path(track: TrackId) -> std::path::PathBuf {
     let slug = match track {
         TrackId::Stadium => "stadium",
         TrackId::GrandPrix => "grand-prix",
+        TrackId::Colossus => "colossus",
     };
     dir.join(format!("ghost-{slug}.json"))
 }
@@ -2553,6 +2631,7 @@ async fn run_practice(
     let mut track_id = TrackId::default();
     let mut track = Track::from_id(track_id);
     let mut track_pixels = build_track_pixels(&track);
+    let mut minimap_mask = build_minimap_mask(&track);
     let mut ghost = load_ghost(track_id);
 
     let mut race_state = RaceState::Waiting;
@@ -2626,6 +2705,7 @@ async fn run_practice(
                                 };
                                 track = Track::from_id(track_id);
                                 track_pixels = build_track_pixels(&track);
+                                minimap_mask = build_minimap_mask(&track);
                                 ghost = load_ghost(track_id);
                                 me = practice_kart(&name, &track);
                                 cam_angle = track.start_angle;
@@ -2800,7 +2880,7 @@ async fn run_practice(
                     canvas.draw_time_banner(total_time);
                     canvas.draw_lap_times(&me.lap_times);
                     canvas.draw_speed_bar(me.speed.abs(), 32.0);
-                    canvas.draw_minimap(&track, &karts, Some(me.id), &[], total_time);
+                    canvas.draw_minimap(&track, &minimap_mask, &karts, Some(me.id), &[], total_time);
                 }
                 RaceState::Waiting => canvas.draw_title_logo(),
                 RaceState::Finished => {}

@@ -104,6 +104,8 @@ Circuits (pick with `[` / `]` in any lobby):
 
 - **Stadium Loop** — two straights + two semicircles, 3 laps.
 - **Grand Prix Circuit** — long winding course on a narrower road, 5 laps.
+- **Colossus Speedway** — a 240×120 world (4× the classic map) with a
+  434-unit lap of huge sweepers you can hold a drift through, 3 laps.
 
 ## Architecture
 
@@ -131,9 +133,13 @@ multiblex/
   `Game` (lobby, race, points). Empty rooms are pruned.
 - **Track**: each circuit is a *closed polyline centerline* (`Track`) built
   from a tiny `TrackId` both binaries share — geometry never goes over the
-  wire. `Track::info(pos) → (distance, along)` projects onto the loop;
+  wire. Every track also defines its own **world size** (physics bounds,
+  texture and minimap follow it), which is how Colossus gets a 240×120 map.
+  `Track::info(pos) → (distance, along)` projects onto the loop;
   `point_at`/`forward_at`/`surface` derive everything else. Add a circuit by
-  writing one `Track::*()` constructor and a `TrackId` variant.
+  writing one `Track::*()` constructor and a `TrackId` variant — the geometry
+  tests (`cargo test -p multiblex-shared`) check it stays in bounds and never
+  self-overlaps.
 - **Rendering**: each terminal cell uses the `▀` half-block glyph (fg = top
   pixel, bg = bottom pixel) for 2× vertical resolution. The pixel canvas is
   sized to the terminal (capped at 360×220) and the whole HUD scales with it.

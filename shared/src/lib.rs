@@ -67,6 +67,9 @@ pub enum TrackId {
     Stadium,
     /// A long, winding grand-prix circuit with chicanes and hairpins, 5 laps.
     GrandPrix,
+    /// A colossal 240×120 world — twice the map in each direction, huge
+    /// sweepers and a back-straight you can flat-out drift across. 3 laps.
+    Colossus,
 }
 
 impl Default for TrackId {
@@ -75,13 +78,14 @@ impl Default for TrackId {
     }
 }
 
-pub const ALL_TRACKS: [TrackId; 2] = [TrackId::Stadium, TrackId::GrandPrix];
+pub const ALL_TRACKS: [TrackId; 3] = [TrackId::Stadium, TrackId::GrandPrix, TrackId::Colossus];
 
 impl TrackId {
     pub fn display_name(self) -> &'static str {
         match self {
             TrackId::Stadium => "Stadium Loop",
             TrackId::GrandPrix => "Grand Prix Circuit",
+            TrackId::Colossus => "Colossus Speedway",
         }
     }
     /// How many laps this circuit is raced over.
@@ -89,6 +93,7 @@ impl TrackId {
         match self {
             TrackId::Stadium => 3,
             TrackId::GrandPrix => 5,
+            TrackId::Colossus => 3,
         }
     }
     /// Next track in the picker carousel (wraps around).
@@ -337,6 +342,11 @@ pub struct Track {
     pub id: TrackId,
     pub name: &'static str,
     pub laps: u32,
+    /// World dimensions for this circuit. The classic tracks live in the
+    /// original 120×60; bigger circuits get a bigger world (physics bounds,
+    /// textures and minimaps all follow these).
+    pub world_w: f32,
+    pub world_h: f32,
     pub road_half: f32,
     pub edge_half: f32,
     /// Closed centerline: segment `i` runs from `pts[i]` to `pts[(i+1) % n]`.
@@ -355,6 +365,7 @@ impl Track {
         match id {
             TrackId::Stadium => Track::stadium(),
             TrackId::GrandPrix => Track::grand_prix(),
+            TrackId::Colossus => Track::colossus(),
         }
     }
 
@@ -393,6 +404,8 @@ impl Track {
             id,
             name,
             laps,
+            world_w: GAME_W,
+            world_h: GAME_H,
             road_half,
             edge_half,
             pts,
@@ -483,6 +496,60 @@ impl Track {
             let nx = (fwd + std::f32::consts::FRAC_PI_2).cos();
             let ny = (fwd + std::f32::consts::FRAC_PI_2).sin();
             for off in [-2.2f32, 2.2] {
+                boxes.push(Vec2::new(c.x + nx * off, c.y + ny * off));
+            }
+        }
+        t.item_boxes = boxes;
+        t
+    }
+
+    /// A colossal speedway in a 240×120 world — 4× the area of the classic
+    /// map. Same harmonic-perturbation construction as the Grand Prix (so it
+    /// closes perfectly and never self-intersects), but with low harmonics at
+    /// big amplitude: enormous sweepers you can hold a drift through, a long
+    /// pinched back section, and a wide road because speeds stay high.
+    pub fn colossus() -> Track {
+        use std::f32::consts::TAU;
+        let world_w = 240.0f32;
+        let world_h = 120.0f32;
+        let road_half = 6.5;
+        let edge_half = 7.5;
+        let cx = world_w / 2.0;
+        let cy = world_h / 2.0;
+        let rx = 84.0f32;
+        let ry = 40.0f32;
+        let n = 700usize;
+        let perturb = |th: f32| -> f32 {
+            1.0 + 0.13 * (2.0 * th + 0.7).sin() + 0.08 * (3.0 * th).cos()
+                - 0.04 * (5.0 * th + 1.9).sin()
+                + 0.03 * (7.0 * th).sin()
+        };
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let th = TAU * i as f32 / n as f32;
+            let pr = perturb(th);
+            pts.push(Vec2::new(cx + rx * pr * th.cos(), cy + ry * pr * th.sin()));
+        }
+        let mut t = Track::from_polyline(
+            TrackId::Colossus,
+            TrackId::Colossus.display_name(),
+            TrackId::Colossus.laps(),
+            road_half,
+            edge_half,
+            pts,
+            Vec::new(),
+        );
+        t.world_w = world_w;
+        t.world_h = world_h;
+        // Three item-box lines spread around the long lap, three lanes wide.
+        let mut boxes = Vec::new();
+        for frac in [0.08f32, 0.40, 0.72] {
+            let s = frac * t.total;
+            let c = t.point_at(s);
+            let fwd = t.forward_at(s);
+            let nx = (fwd + std::f32::consts::FRAC_PI_2).cos();
+            let ny = (fwd + std::f32::consts::FRAC_PI_2).sin();
+            for off in [-2.8f32, 0.0, 2.8] {
                 boxes.push(Vec2::new(c.x + nx * off, c.y + ny * off));
             }
         }
@@ -714,16 +781,16 @@ pub fn step_kart(k: &mut Kart, input: &InputState, ctx: &StepCtx) {
         k.pos.x = 1.0;
         k.speed *= 0.5;
     }
-    if k.pos.x > GAME_W - 1.0 {
-        k.pos.x = GAME_W - 1.0;
+    if k.pos.x > ctx.track.world_w - 1.0 {
+        k.pos.x = ctx.track.world_w - 1.0;
         k.speed *= 0.5;
     }
     if k.pos.y < 1.0 {
         k.pos.y = 1.0;
         k.speed *= 0.5;
     }
-    if k.pos.y > GAME_H - 1.0 {
-        k.pos.y = GAME_H - 1.0;
+    if k.pos.y > ctx.track.world_h - 1.0 {
+        k.pos.y = ctx.track.world_h - 1.0;
         k.speed *= 0.5;
     }
 }
@@ -834,6 +901,7 @@ mod tests {
     fn track_geometry_report() {
         report(&Track::stadium());
         report(&Track::grand_prix());
+        report(&Track::colossus());
     }
 
     #[test]
@@ -842,12 +910,12 @@ mod tests {
             let t = Track::from_id(id);
             for p in &t.pts {
                 assert!(
-                    p.x >= 0.0 && p.x <= GAME_W && p.y >= 0.0 && p.y <= GAME_H,
+                    p.x >= 0.0 && p.x <= t.world_w && p.y >= 0.0 && p.y <= t.world_h,
                     "{} centerline point {:?} out of [0,{}]x[0,{}]",
                     t.name,
                     p,
-                    GAME_W,
-                    GAME_H
+                    t.world_w,
+                    t.world_h
                 );
             }
         }

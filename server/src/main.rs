@@ -508,7 +508,11 @@ impl Game {
                 return false;
             }
             // World bounds: if shell leaves world, drop it.
-            if sh.pos.x < 0.0 || sh.pos.x >= GAME_W || sh.pos.y < 0.0 || sh.pos.y >= GAME_H {
+            if sh.pos.x < 0.0
+                || sh.pos.x >= track.world_w
+                || sh.pos.y < 0.0
+                || sh.pos.y >= track.world_h
+            {
                 return false;
             }
             // Bounce off road edges.
@@ -526,7 +530,7 @@ impl Game {
                 let dot = sh.vel.x * nx + sh.vel.y * ny;
                 sh.vel.x -= 2.0 * dot * nx;
                 sh.vel.y -= 2.0 * dot * ny;
-                let pushback = d - EDGE_HALF + 0.5;
+                let pushback = d - track.edge_half + 0.5;
                 sh.pos.x -= nx * pushback;
                 sh.pos.y -= ny * pushback;
                 sh.bounces_left -= 1;
