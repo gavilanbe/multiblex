@@ -6,7 +6,7 @@ pub const GAME_W: f32 = 120.0;
 pub const GAME_H: f32 = 60.0;
 pub const TICK_HZ: u32 = 30;
 pub const TICK_DT: f32 = 1.0 / TICK_HZ as f32;
-pub const MAX_PLAYERS: usize = 4;
+pub const MAX_PLAYERS: usize = 8;
 pub const TOTAL_LAPS: u32 = 3;
 
 // Stadium centerline geometry. Two straights joined by two semicircles.
@@ -47,12 +47,15 @@ impl Vec2 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputState {
     pub throttle: bool,
     pub brake: bool,
     pub left: bool,
     pub right: bool,
+    /// Hold to powerslide; release to cash the mini-turbo.
+    #[serde(default)]
+    pub drift: bool,
 }
 
 /// Which circuit the lobby/race is using. Tiny enough to ship in every
@@ -168,6 +171,15 @@ pub struct Kart {
     pub spin: f32, // remaining spin-out time after banana hit
     #[serde(default)]
     pub star: f32, // remaining Star (invuln + speed) time
+    /// Drift state: -1 sliding left, +1 sliding right, 0 not drifting.
+    #[serde(default)]
+    pub drift_dir: i8,
+    /// Seconds of accumulated drift charge (mini-turbo meter).
+    #[serde(default)]
+    pub drift_charge: f32,
+    /// Completed lap times, in race seconds.
+    #[serde(default)]
+    pub lap_times: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -209,10 +221,21 @@ pub enum ServerMsg {
     },
     Finished {
         results: Vec<RaceResult>,
+        /// Fastest single lap of the race, if anyone completed one.
+        #[serde(default)]
+        best_lap: Option<BestLap>,
     },
     Bye {
         reason: String,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BestLap {
+    pub name: String,
+    pub time: f32,
+    /// True when this lap also beat the all-time track record.
+    pub track_record: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -221,14 +244,24 @@ pub struct RaceResult {
     pub place: u32,
     pub finish_time: Option<f32>,
     pub is_bot: bool,
+    /// Championship points accumulated this session (across races).
+    #[serde(default)]
+    pub points: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
-    Join { name: String },
+    Join {
+        name: String,
+        /// Room code — players in different rooms never see each other.
+        #[serde(default)]
+        room: String,
+    },
     Ready,
     Input(InputState),
     UseItem,
+    /// Reset the kart onto the centerline at its current progress (when stuck).
+    Respawn,
     /// Pick a circuit in the lobby. Ignored unless the race is `Waiting`.
     SelectTrack(TrackId),
 }
@@ -535,6 +568,196 @@ impl Track {
         }
         (n - 1, 1.0)
     }
+}
+
+// ---------- Kart physics ----------
+//
+// One step function shared by the server simulation and the client's local
+// prediction, so the predicted kart and the authoritative kart run the exact
+// same code and only ever diverge by network latency.
+
+pub const MAX_SPEED_ROAD: f32 = 30.0;
+pub const MAX_SPEED_GRASS: f32 = 11.0;
+pub const ACCEL_ROAD: f32 = 38.0;
+pub const ACCEL_GRASS: f32 = 13.0;
+pub const DRAG: f32 = 6.5;
+pub const BRAKE_DECEL: f32 = 60.0;
+pub const TURN_RATE: f32 = 2.7;
+pub const BOOST_ACCEL: f32 = 50.0;
+pub const BOOST_CAP_BONUS: f32 = 12.0;
+
+pub const DRIFT_MIN_SPEED: f32 = 14.0;
+pub const DRIFT_SLIP: f32 = 0.30; // rad the velocity lags behind the nose while sliding
+pub const DRIFT_TURN_IN: f32 = 1.55; // steering multiplier into the drift
+pub const DRIFT_TURN_OUT: f32 = 0.45; // steering multiplier against the drift
+pub const DRIFT_MINI_CHARGE: f32 = 0.9; // secs of charge for the small mini-turbo
+pub const DRIFT_SUPER_CHARGE: f32 = 1.9; // secs of charge for the big one
+pub const DRIFT_MINI_BOOST: f32 = 0.6; // boost seconds granted on release
+pub const DRIFT_SUPER_BOOST: f32 = 1.3;
+
+pub fn wrap_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+pub struct StepCtx<'a> {
+    pub track: &'a Track,
+    pub dt: f32,
+    pub race_started: bool,
+    /// Bots rotate `angle` directly before the step; skip player steering for them.
+    pub external_steering: bool,
+}
+
+/// Advance one kart by `dt`: throttle/brake/drag, steering, drift + mini-turbo,
+/// spin-out, boost/star timers and position integration with world-bounds clamp.
+/// Does NOT touch lap counting — see `update_progress`.
+pub fn step_kart(k: &mut Kart, input: &InputState, ctx: &StepCtx) {
+    use std::f32::consts::TAU;
+    let dt = ctx.dt;
+    let on_grass = ctx.track.surface(k.pos) == Surface::Grass;
+    let starred = k.star > 0.0;
+    let max_speed = if starred {
+        MAX_SPEED_ROAD * STAR_SPEED_MULT
+    } else if on_grass {
+        MAX_SPEED_GRASS
+    } else {
+        MAX_SPEED_ROAD
+    };
+    let accel = if on_grass && !starred { ACCEL_GRASS } else { ACCEL_ROAD };
+
+    if !ctx.race_started {
+        k.speed *= (1.0 - 4.0 * dt).max(0.0);
+    } else {
+        if input.throttle {
+            k.speed += accel * dt;
+        }
+        if input.brake {
+            k.speed -= BRAKE_DECEL * dt;
+        }
+        k.speed -= DRAG * dt;
+        if k.boost > 0.0 {
+            k.boost = (k.boost - dt).max(0.0);
+            k.speed += BOOST_ACCEL * dt;
+        }
+    }
+
+    let cap = max_speed + if k.boost > 0.0 { BOOST_CAP_BONUS } else { 0.0 };
+    if k.speed > cap {
+        k.speed = cap;
+    }
+    if k.speed < -8.0 {
+        k.speed = -8.0;
+    }
+    if k.speed.abs() < 0.3 && !input.throttle && !input.brake {
+        k.speed = 0.0;
+    }
+
+    if k.star > 0.0 {
+        k.star = (k.star - dt).max(0.0);
+    }
+
+    if k.spin > 0.0 {
+        // Spinning out: controls locked, kart pirouettes and bleeds speed.
+        k.spin = (k.spin - dt).max(0.0);
+        k.angle += (TAU / SPIN_DURATION_SECS) * dt;
+        k.speed *= (1.0 - 3.0 * dt).max(0.0);
+        k.drift_dir = 0;
+        k.drift_charge = 0.0;
+    } else if !ctx.external_steering && ctx.race_started {
+        let steer = (input.right as i8 - input.left as i8) as f32;
+        let speed_factor = (k.speed.abs() / 6.0).clamp(0.0, 1.0);
+        let drifting = input.drift && k.speed > DRIFT_MIN_SPEED;
+
+        if drifting && k.drift_dir == 0 && steer != 0.0 {
+            // Drift direction locks on initiation, like SMK's hop-slide.
+            k.drift_dir = steer as i8;
+        }
+        if (!drifting || k.speed <= DRIFT_MIN_SPEED * 0.8) && k.drift_dir != 0 {
+            // Released (or scrubbed off too much speed): cash the mini-turbo.
+            if k.drift_charge >= DRIFT_SUPER_CHARGE {
+                k.boost = (k.boost + DRIFT_SUPER_BOOST).min(3.0);
+            } else if k.drift_charge >= DRIFT_MINI_CHARGE {
+                k.boost = (k.boost + DRIFT_MINI_BOOST).min(3.0);
+            }
+            k.drift_dir = 0;
+            k.drift_charge = 0.0;
+        }
+
+        if k.drift_dir != 0 {
+            let dir = k.drift_dir as f32;
+            // Asymmetric steering while sliding: sharp into the corner, shallow
+            // against it — counter-steering shapes the arc but can't exit the drift.
+            let mult = if steer == 0.0 {
+                0.9
+            } else if steer == dir {
+                DRIFT_TURN_IN
+            } else {
+                DRIFT_TURN_OUT
+            };
+            k.angle += dir * TURN_RATE * mult * speed_factor * dt;
+            k.drift_charge += if steer == dir { dt } else { dt * 0.4 };
+        } else {
+            k.angle += steer * TURN_RATE * speed_factor * dt;
+        }
+    }
+
+    // Velocity lags the nose while drifting — the visible outward slide.
+    let move_angle = k.angle - (k.drift_dir as f32) * DRIFT_SLIP;
+    k.pos.x += move_angle.cos() * k.speed * dt;
+    k.pos.y += move_angle.sin() * k.speed * dt;
+    if k.pos.x < 1.0 {
+        k.pos.x = 1.0;
+        k.speed *= 0.5;
+    }
+    if k.pos.x > GAME_W - 1.0 {
+        k.pos.x = GAME_W - 1.0;
+        k.speed *= 0.5;
+    }
+    if k.pos.y < 1.0 {
+        k.pos.y = 1.0;
+        k.speed *= 0.5;
+    }
+    if k.pos.y > GAME_H - 1.0 {
+        k.pos.y = GAME_H - 1.0;
+        k.speed *= 0.5;
+    }
+}
+
+/// Re-project the kart onto the centerline and advance cumulative progress.
+/// Returns `Some(lap)` when a start-line crossing bumped the lap counter.
+/// The per-tick jump limit stops infield shortcuts from teleporting progress.
+pub fn update_progress(k: &mut Kart, track: &Track) -> Option<u32> {
+    let (_, along) = track.info(k.pos);
+    let total = track.total_length();
+    let lap_base = (k.progress / total).floor() * total;
+    let candidates = [
+        lap_base + along - total,
+        lap_base + along,
+        lap_base + along + total,
+    ];
+    let mut best = k.progress;
+    let mut best_d = f32::MAX;
+    for c in candidates {
+        let d = (c - k.progress).abs();
+        if d < best_d {
+            best = c;
+            best_d = d;
+        }
+    }
+    if (best - k.progress).abs() < 6.0 {
+        k.progress = best;
+    }
+    let new_lap_i = (k.progress / total).floor() as i32;
+    if new_lap_i > k.lap as i32 {
+        k.lap = new_lap_i.max(0) as u32;
+        return Some(k.lap);
+    }
+    None
 }
 
 pub const PLAYER_COLORS: [(u8, u8, u8); 8] = [

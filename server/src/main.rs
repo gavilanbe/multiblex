@@ -1,6 +1,7 @@
 use anyhow::Result;
 use multiblex_shared::*;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,56 @@ use tokio::time::{interval, Instant};
 
 const BOT_NAMES: &[&str] = &["Kong", "Lumi", "Vega", "Otto", "Rune", "Pippa", "Zoltan", "Bonk"];
 
+/// Championship points per finishing place, F1-kart style.
+const POINTS: [u32; 8] = [10, 8, 6, 5, 4, 3, 2, 1];
+
+const DEFAULT_ROOM: &str = "MAIN";
+
 type PlayerId = u32;
+
+// ---------- All-time track records (persisted across server restarts) ----------
+
+#[derive(Default, Serialize, Deserialize)]
+struct Records {
+    /// track name → (player name, best lap seconds). Bots are excluded.
+    best_lap: HashMap<String, (String, f32)>,
+}
+
+impl Records {
+    const FILE: &'static str = "multiblex-records.json";
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::FILE)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::FILE, s);
+        }
+    }
+
+    /// Returns true (and persists) when `t` beats the stored record.
+    fn submit(&mut self, track: &str, name: &str, t: f32) -> bool {
+        match self.best_lap.get(track) {
+            Some((_, best)) if *best <= t => false,
+            _ => {
+                self.best_lap.insert(track.into(), (name.into(), t));
+                self.save();
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Config {
+    /// Bot skill is drawn uniformly from this range (0 = clueless, 1 = ace).
+    bot_skill: (f32, f32),
+    records: Arc<std::sync::Mutex<Records>>,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum JoinReject {
@@ -36,6 +86,8 @@ struct PlayerSlot {
     input: InputState,
     kart: Kart,
     bot_lane_offset: f32,
+    /// 0..1; drives bot top speed and racing-line lookahead.
+    bot_skill: f32,
 }
 
 struct Game {
@@ -53,23 +105,17 @@ struct Game {
     shells: Vec<Shell>,
     next_shell_id: u32,
     lightning_flash: f32,
-}
-
-fn wrap_pi(mut a: f32) -> f32 {
-    while a > std::f32::consts::PI {
-        a -= std::f32::consts::TAU;
-    }
-    while a < -std::f32::consts::PI {
-        a += std::f32::consts::TAU;
-    }
-    a
+    /// Fastest lap of the current race.
+    race_best: Option<BestLap>,
+    /// Championship points by player name, accumulated across races this session.
+    session_points: HashMap<String, u32>,
+    cfg: Config,
 }
 
 /// Pick an item from a box. Drop probabilities are mildly position-aware:
-/// karts in the back get slightly luckier (more Stars/Lightning) — classic Mario Kart rubber-banding.
-fn pick_item(rng: &mut impl Rng, place: u32) -> Item {
-    // Bias: places 1-2 lean toward Banana/Mushroom; 3-4 get more strategic items.
-    let back = place >= 3;
+/// karts in the back half get luckier (more Stars/Lightning) — classic Mario Kart rubber-banding.
+fn pick_item(rng: &mut impl Rng, place: u32, field_size: usize) -> Item {
+    let back = (place as usize) * 2 > field_size;
     let r: f32 = rng.gen_range(0.0..1.0);
     if back {
         if r < 0.30 { Item::Mushroom }
@@ -117,6 +163,9 @@ fn make_kart(id: u32, color_idx: u8, slot_idx: u32, name: String, is_bot: bool, 
         item: None,
         spin: 0.0,
         star: 0.0,
+        drift_dir: 0,
+        drift_charge: 0.0,
+        lap_times: Vec::new(),
     }
 }
 
@@ -136,7 +185,7 @@ fn item_boxes_for(track: &Track) -> Vec<ItemBox> {
 }
 
 impl Game {
-    fn new() -> Self {
+    fn new(cfg: Config) -> Self {
         let track_id = TrackId::default();
         let track = Track::from_id(track_id);
         let item_boxes = item_boxes_for(&track);
@@ -155,6 +204,9 @@ impl Game {
             shells: Vec::new(),
             next_shell_id: 1,
             lightning_flash: 0.0,
+            race_best: None,
+            session_points: HashMap::new(),
+            cfg,
         }
     }
 
@@ -249,6 +301,7 @@ impl Game {
                 input: InputState::default(),
                 kart,
                 bot_lane_offset: 0.0,
+                bot_skill: 0.0,
             },
         );
         self.rebuild_grid();
@@ -257,6 +310,7 @@ impl Game {
 
     fn fill_with_bots(&mut self) {
         let mut rng = rand::thread_rng();
+        let (lo, hi) = self.cfg.bot_skill;
         while self.players.len() < MAX_PLAYERS {
             let used: Vec<String> = self.players.values().map(|p| p.name.clone()).collect();
             let name = BOT_NAMES
@@ -279,6 +333,7 @@ impl Game {
                     input: InputState::default(),
                     kart,
                     bot_lane_offset: rng.gen_range(-2.5..2.5),
+                    bot_skill: rng.gen_range(lo..hi),
                 },
             );
         }
@@ -298,6 +353,7 @@ impl Game {
         self.countdown = COUNTDOWN_SECS;
         self.elapsed = 0.0;
         self.finish_count = 0;
+        self.race_best = None;
     }
 
     fn tick(&mut self, dt: f32) {
@@ -383,6 +439,7 @@ impl Game {
 
         // Pickup: any kart inside an active box's radius (and without an item) picks it up.
         let ids: Vec<PlayerId> = self.players.keys().copied().collect();
+        let field_size = self.players.len();
         let mut rng = rand::thread_rng();
         for id in &ids {
             let (has_item, finished, pos, place) = {
@@ -401,7 +458,7 @@ impl Game {
                 if dx * dx + dy * dy <= ITEM_BOX_PICKUP_RADIUS * ITEM_BOX_PICKUP_RADIUS {
                     ib.active = false;
                     ib.respawn_in = ITEM_BOX_RESPAWN_SECS;
-                    let item = pick_item(&mut rng, place);
+                    let item = pick_item(&mut rng, place, field_size);
                     if let Some(p) = self.players.get_mut(id) {
                         p.kart.item = Some(item);
                     }
@@ -501,14 +558,24 @@ impl Game {
             }
         }
 
-        // Tick per-kart timers (spin, star).
-        for p in self.players.values_mut() {
-            if p.kart.spin > 0.0 {
-                p.kart.spin = (p.kart.spin - dt).max(0.0);
+        // Spin/star timers are decremented inside `step_kart` (shared physics).
+    }
+
+    /// Reset a stuck kart onto the centerline at its current progress.
+    fn respawn(&mut self, id: PlayerId) {
+        let track = &self.track;
+        if let Some(p) = self.players.get_mut(&id) {
+            if p.kart.finished {
+                return;
             }
-            if p.kart.star > 0.0 {
-                p.kart.star = (p.kart.star - dt).max(0.0);
-            }
+            let s = p.kart.progress.rem_euclid(track.total_length());
+            p.kart.pos = track.point_at(s);
+            p.kart.angle = track.forward_at(s);
+            p.kart.speed = 0.0;
+            p.kart.spin = 0.0;
+            p.kart.boost = 0.0;
+            p.kart.drift_dir = 0;
+            p.kart.drift_charge = 0.0;
         }
     }
 
@@ -603,14 +670,30 @@ impl Game {
 
         let ids: Vec<PlayerId> = self.players.keys().copied().collect();
         for id in ids {
-            let (is_bot, finished, pos, angle, progress, lane) = {
+            let (is_bot, finished, spinning, pos, angle, progress, lane, skill) = {
                 let p = &self.players[&id];
-                (p.is_bot, p.kart.finished, p.kart.pos, p.kart.angle, p.kart.progress, p.bot_lane_offset)
+                (
+                    p.is_bot,
+                    p.kart.finished,
+                    p.kart.spin > 0.0,
+                    p.kart.pos,
+                    p.kart.angle,
+                    p.kart.progress,
+                    p.bot_lane_offset,
+                    p.bot_skill,
+                )
             };
             if !is_bot || finished {
                 continue;
             }
-            let look = 9.0;
+            if spinning {
+                // No magical steering through a spin-out.
+                let p = self.players.get_mut(&id).unwrap();
+                p.input = InputState::default();
+                continue;
+            }
+            // Skilled bots look further ahead → smoother, faster lines.
+            let look = 6.0 + 6.0 * skill;
             let target_pt = self.track.point_at(progress + look);
             let fwd = self.track.forward_at(progress + look);
             let normal = fwd + std::f32::consts::FRAC_PI_2;
@@ -628,6 +711,7 @@ impl Game {
                 brake: da.abs() > 1.2,
                 left: clamped < -0.05,
                 right: clamped > 0.05,
+                drift: false,
             };
             p.kart.angle += clamped; // bots get magical steering
         }
@@ -640,115 +724,67 @@ impl Game {
         let race_started = matches!(self.state, RaceState::Racing);
         let ids: Vec<PlayerId> = self.players.keys().copied().collect();
 
+        // Rubber-band reference: the leading human's progress. Bots behind it get
+        // a higher speed cap, bots ahead get reined in — keeps races close
+        // without ever touching human physics.
+        let human_best = self
+            .players
+            .values()
+            .filter(|p| !p.is_bot)
+            .map(|p| p.kart.progress)
+            .fold(f32::NEG_INFINITY, f32::max);
+
         for id in &ids {
+            let track = &self.track;
             let p = self.players.get_mut(id).unwrap();
             if p.kart.finished {
                 continue;
             }
-            let on_grass = self.track.surface(p.kart.pos) == Surface::Grass;
-            let starred = p.kart.star > 0.0;
-            // Star bypasses grass slow-down.
-            let max_speed_road = if starred { 30.0 * STAR_SPEED_MULT } else { 30.0 };
-            let max_speed_grass = if starred { 30.0 * STAR_SPEED_MULT } else { 11.0 };
-            let max_speed = if on_grass && !starred { max_speed_grass } else { max_speed_road };
-            let accel = if on_grass && !starred { 13.0 } else { 38.0 };
-            let drag = 6.5;
-            let brake_decel = 60.0;
+            let ctx = StepCtx {
+                track,
+                dt,
+                race_started,
+                external_steering: p.is_bot,
+            };
+            step_kart(&mut p.kart, &p.input, &ctx);
 
-            if !race_started {
-                p.kart.speed *= (1.0 - 4.0 * dt).max(0.0);
-            } else {
-                if p.input.throttle {
-                    p.kart.speed += accel * dt;
-                }
-                if p.input.brake {
-                    p.kart.speed -= brake_decel * dt;
-                }
-                p.kart.speed -= drag * dt;
-                if p.kart.boost > 0.0 {
-                    p.kart.boost -= dt;
-                    p.kart.speed += 50.0 * dt;
+            if p.is_bot && human_best.is_finite() {
+                let gap = human_best - p.kart.progress; // >0 → bot is behind
+                let rubber = (1.0 + gap / 120.0).clamp(0.88, 1.15);
+                let cap = MAX_SPEED_ROAD * (0.84 + 0.18 * p.bot_skill) * rubber;
+                if p.kart.speed > cap && p.kart.star <= 0.0 {
+                    p.kart.speed = cap;
                 }
             }
 
-            let cap = max_speed + if p.kart.boost > 0.0 { 12.0 } else { 0.0 };
-            if p.kart.speed > cap {
-                p.kart.speed = cap;
-            }
-            if p.kart.speed < -8.0 {
-                p.kart.speed = -8.0;
-            }
-            if p.kart.speed.abs() < 0.3 && !p.input.throttle && !p.input.brake {
-                p.kart.speed = 0.0;
-            }
-
-            // Spinning out: kart loses control + drops speed. No steering input
-            // is honored, and the visual angle rotates 2π over SPIN_DURATION_SECS.
-            if p.kart.spin > 0.0 {
-                p.kart.angle += (std::f32::consts::TAU / SPIN_DURATION_SECS) * dt;
-                p.kart.speed *= (1.0 - 3.0 * dt).max(0.0);
-            } else if !p.is_bot && race_started {
-                let speed_factor = (p.kart.speed.abs() / 6.0).clamp(0.0, 1.0);
-                let turn_rate = 2.7 * speed_factor;
-                if p.input.left {
-                    p.kart.angle -= turn_rate * dt;
+            if let Some(_lap) = update_progress(&mut p.kart, track) {
+                let lap_start: f32 = p.kart.lap_times.iter().sum();
+                let lap_time = self.elapsed - lap_start;
+                p.kart.lap_times.push(lap_time);
+                let name = p.kart.name.clone();
+                let is_bot = p.is_bot;
+                // All-time records are humans-only (bots would squat them).
+                let track_record = !is_bot
+                    && self
+                        .cfg
+                        .records
+                        .lock()
+                        .map(|mut r| r.submit(self.track.name, &name, lap_time))
+                        .unwrap_or(false);
+                if self.race_best.as_ref().map_or(true, |b| lap_time < b.time) {
+                    self.race_best = Some(BestLap {
+                        name,
+                        time: lap_time,
+                        track_record,
+                    });
                 }
-                if p.input.right {
-                    p.kart.angle += turn_rate * dt;
-                }
-            }
-
-            let dx = p.kart.angle.cos() * p.kart.speed * dt;
-            let dy = p.kart.angle.sin() * p.kart.speed * dt;
-            let mut new_pos = Vec2::new(p.kart.pos.x + dx, p.kart.pos.y + dy);
-            if new_pos.x < 1.0 {
-                new_pos.x = 1.0;
-                p.kart.speed *= 0.5;
-            }
-            if new_pos.x > GAME_W - 1.0 {
-                new_pos.x = GAME_W - 1.0;
-                p.kart.speed *= 0.5;
-            }
-            if new_pos.y < 1.0 {
-                new_pos.y = 1.0;
-                p.kart.speed *= 0.5;
-            }
-            if new_pos.y > GAME_H - 1.0 {
-                new_pos.y = GAME_H - 1.0;
-                p.kart.speed *= 0.5;
-            }
-
-            let (_, along) = self.track.info(new_pos);
-            let total = self.track.total_length();
-            let lap_base = (p.kart.progress / total).floor() * total;
-            let candidates = [
-                lap_base + along - total,
-                lap_base + along,
-                lap_base + along + total,
-            ];
-            let mut best = p.kart.progress;
-            let mut best_d = f32::MAX;
-            for c in candidates {
-                let d = (c - p.kart.progress).abs();
-                if d < best_d {
-                    best = c;
-                    best_d = d;
-                }
-            }
-            // Limit per-tick progress jump.
-            if (best - p.kart.progress).abs() < 6.0 {
-                p.kart.progress = best;
-            }
-            let new_lap_i = (p.kart.progress / total).floor() as i32;
-            if new_lap_i > p.kart.lap as i32 {
-                p.kart.lap = new_lap_i.max(0) as u32;
+                let p = self.players.get_mut(id).unwrap();
                 if p.kart.lap >= self.track.laps {
                     p.kart.finished = true;
                     p.kart.finish_time = Some(self.elapsed);
                     self.finish_count += 1;
                 }
             }
-            p.kart.pos = new_pos;
         }
 
         // Pairwise soft collisions.
@@ -805,19 +841,35 @@ impl Game {
         }
     }
 
-    fn send_results(&self) {
-        let mut karts: Vec<&Kart> = self.players.values().map(|p| &p.kart).collect();
+    fn send_results(&mut self) {
+        let mut karts: Vec<Kart> = self.players.values().map(|p| p.kart.clone()).collect();
         karts.sort_by_key(|k| k.place);
+        // Award championship points and report each racer's session total.
         let results: Vec<RaceResult> = karts
             .into_iter()
-            .map(|k| RaceResult {
-                name: k.name.clone(),
-                place: k.place,
-                finish_time: k.finish_time,
-                is_bot: k.is_bot,
+            .map(|k| {
+                let award = POINTS
+                    .get((k.place as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0);
+                let total = self
+                    .session_points
+                    .entry(k.name.clone())
+                    .and_modify(|p| *p += award)
+                    .or_insert(award);
+                RaceResult {
+                    name: k.name.clone(),
+                    place: k.place,
+                    finish_time: k.finish_time,
+                    is_bot: k.is_bot,
+                    points: *total,
+                }
             })
             .collect();
-        self.broadcast(&ServerMsg::Finished { results });
+        self.broadcast(&ServerMsg::Finished {
+            results,
+            best_lap: self.race_best.clone(),
+        });
     }
 
     fn state_msg(&self) -> ServerMsg {
@@ -837,7 +889,38 @@ impl Game {
     }
 }
 
-async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()> {
+/// All rooms behind one lock. A room is created on first Join with its code
+/// and pruned when its last player leaves (the default room sticks around).
+struct ServerState {
+    rooms: HashMap<String, Game>,
+    cfg: Config,
+}
+
+impl ServerState {
+    fn room_mut(&mut self, code: &str) -> &mut Game {
+        let cfg = self.cfg.clone();
+        self.rooms
+            .entry(code.to_string())
+            .or_insert_with(|| Game::new(cfg))
+    }
+}
+
+fn sanitize_room(raw: &str) -> String {
+    let code: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(8)
+        .collect();
+    if code.is_empty() {
+        DEFAULT_ROOM.to_string()
+    } else {
+        code
+    }
+}
+
+async fn run_connection(stream: TcpStream, shared: Arc<Mutex<ServerState>>) -> Result<()> {
     stream.set_nodelay(true).ok();
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read).lines();
@@ -851,10 +934,11 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
         Ok(m) => m,
         Err(_) => return Ok(()),
     };
-    let name = match join {
-        ClientMsg::Join { name } => {
+    let (name, room) = match join {
+        ClientMsg::Join { name, room } => {
             let t: String = name.trim().chars().take(16).collect();
-            if t.is_empty() { "Racer".into() } else { t }
+            let n = if t.is_empty() { "Racer".into() } else { t };
+            (n, sanitize_room(&room))
         }
         _ => return Ok(()),
     };
@@ -862,7 +946,8 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
 
     let my_id = {
-        let mut g = game.lock().await;
+        let mut s = shared.lock().await;
+        let g = s.room_mut(&room);
         match g.add_human(name.clone(), out_tx.clone()) {
             Ok(id) => id,
             Err(reject) => {
@@ -877,9 +962,11 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
             }
         }
     };
+    println!("  {name} joined room {room} as #{my_id}");
 
     {
-        let g = game.lock().await;
+        let mut s = shared.lock().await;
+        let g = s.room_mut(&room);
         let _ = out_tx.send(ServerMsg::Welcome {
             you: my_id,
             max_players: MAX_PLAYERS,
@@ -909,10 +996,11 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
             Ok(m) => m,
             Err(_) => continue,
         };
+        let mut s = shared.lock().await;
+        let Some(g) = s.rooms.get_mut(&room) else { break };
         match msg {
             ClientMsg::Join { .. } => {}
             ClientMsg::Ready => {
-                let mut g = game.lock().await;
                 if let Some(p) = g.players.get_mut(&my_id) {
                     p.ready = true;
                 }
@@ -920,22 +1008,24 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
                 g.broadcast(&ServerMsg::Lobby { names, ready, track: g.track_id });
                 g.maybe_start();
             }
-            ClientMsg::Input(s) => {
-                let mut g = game.lock().await;
+            ClientMsg::Input(inp) => {
                 if let Some(p) = g.players.get_mut(&my_id) {
                     if !p.is_bot {
-                        p.input = s;
+                        p.input = inp;
                     }
                 }
             }
             ClientMsg::UseItem => {
-                let mut g = game.lock().await;
                 if g.state == RaceState::Racing {
                     g.use_item(my_id);
                 }
             }
+            ClientMsg::Respawn => {
+                if g.state == RaceState::Racing {
+                    g.respawn(my_id);
+                }
+            }
             ClientMsg::SelectTrack(track) => {
-                let mut g = game.lock().await;
                 g.set_track(track);
                 let (names, ready) = g.lobby();
                 g.broadcast(&ServerMsg::Lobby { names, ready, track: g.track_id });
@@ -944,23 +1034,25 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
     }
 
     {
-        let mut g = game.lock().await;
-        g.players.remove(&my_id);
-        // Only re-pack the grid while we're back in the lobby — during
-        // Countdown / Racing / Finished, remaining karts must keep their
-        // in-flight positions or they'd get teleported back to the start.
-        if g.state == RaceState::Waiting {
-            g.rebuild_grid();
-        }
-        let (names, ready) = g.lobby();
-        g.broadcast(&ServerMsg::Lobby { names, ready, track: g.track_id });
-        // If the last human left and only bots remain, drop the race entirely.
-        if g.state != RaceState::Waiting && g.players.values().all(|p| p.is_bot) {
-            g.state = RaceState::Waiting;
-            g.countdown = 0.0;
-            g.elapsed = 0.0;
-            g.finish_count = 0;
-            g.players.clear();
+        let mut s = shared.lock().await;
+        if let Some(g) = s.rooms.get_mut(&room) {
+            g.players.remove(&my_id);
+            // Only re-pack the grid while we're back in the lobby — during
+            // Countdown / Racing / Finished, remaining karts must keep their
+            // in-flight positions or they'd get teleported back to the start.
+            if g.state == RaceState::Waiting {
+                g.rebuild_grid();
+            }
+            let (names, ready) = g.lobby();
+            g.broadcast(&ServerMsg::Lobby { names, ready, track: g.track_id });
+            // If the last human left and only bots remain, drop the race entirely.
+            if g.state != RaceState::Waiting && g.players.values().all(|p| p.is_bot) {
+                g.state = RaceState::Waiting;
+                g.countdown = 0.0;
+                g.elapsed = 0.0;
+                g.finish_count = 0;
+                g.players.clear();
+            }
         }
     }
     drop(out_tx);
@@ -968,17 +1060,51 @@ async fn run_connection(stream: TcpStream, game: Arc<Mutex<Game>>) -> Result<()>
     Ok(())
 }
 
+fn parse_args() -> (String, (f32, f32)) {
+    let mut addr = "0.0.0.0:4321".to_string();
+    let mut bots = (0.4f32, 0.8f32); // normal
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--bots" => {
+                let level = args.next().unwrap_or_default();
+                bots = match level.as_str() {
+                    "easy" => (0.15, 0.5),
+                    "normal" => (0.4, 0.8),
+                    "hard" => (0.65, 1.0),
+                    other => {
+                        eprintln!("unknown bot level '{other}' (easy|normal|hard)");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--help" | "-h" => {
+                eprintln!("usage: multiblex-server [host:port] [--bots easy|normal|hard]");
+                std::process::exit(0);
+            }
+            other => addr = other.to_string(),
+        }
+    }
+    (addr, bots)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let addr = std::env::args().nth(1).unwrap_or_else(|| "0.0.0.0:4321".into());
+    let (addr, bot_skill) = parse_args();
     let listener = TcpListener::bind(&addr).await?;
     let local = listener.local_addr()?;
     println!("🏁 multiblex-server listening on {local}");
-    println!("   max players: {MAX_PLAYERS}  |  laps: {TOTAL_LAPS}  |  tick: {TICK_HZ} Hz");
+    println!("   max players/room: {MAX_PLAYERS}  |  tick: {TICK_HZ} Hz  |  bot skill: {bot_skill:?}");
 
-    let game = Arc::new(Mutex::new(Game::new()));
+    let cfg = Config {
+        bot_skill,
+        records: Arc::new(std::sync::Mutex::new(Records::load())),
+    };
+    let mut rooms = HashMap::new();
+    rooms.insert(DEFAULT_ROOM.to_string(), Game::new(cfg.clone()));
+    let shared = Arc::new(Mutex::new(ServerState { rooms, cfg }));
 
-    let tick_game = game.clone();
+    let tick_shared = shared.clone();
     tokio::spawn(async move {
         let mut iv = interval(Duration::from_millis(1000 / TICK_HZ as u64));
         let mut last = Instant::now();
@@ -987,22 +1113,23 @@ async fn main() -> Result<()> {
             let now = Instant::now();
             let dt = (now - last).as_secs_f32().min(0.1);
             last = now;
-            let snapshot = {
-                let mut g = tick_game.lock().await;
+            let mut s = tick_shared.lock().await;
+            // Tick + broadcast every room; prune empty non-default rooms.
+            s.rooms.retain(|code, g| {
                 g.tick(dt);
-                g.state_msg()
-            };
-            let g = tick_game.lock().await;
-            g.broadcast(&snapshot);
+                let snapshot = g.state_msg();
+                g.broadcast(&snapshot);
+                code == DEFAULT_ROOM || !g.players.is_empty()
+            });
         }
     });
 
     loop {
         let (sock, peer) = listener.accept().await?;
         println!("→ connection from {peer}");
-        let game = game.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connection(sock, game).await {
+            if let Err(e) = run_connection(sock, shared).await {
                 eprintln!("connection error from {peer}: {e}");
             } else {
                 println!("← connection from {peer} closed");
