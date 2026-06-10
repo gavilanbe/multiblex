@@ -22,6 +22,12 @@ use tokio::sync::mpsc;
 
 const KEY_HOLD_MS: u64 = 140;
 
+/// Whether the terminal gave us real key press/release events (Kitty keyboard
+/// protocol). Set during terminal setup; read by restore so the panic hook can
+/// pop the enhancement flags it pushed.
+static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone)]
 struct AppState {
     you: Option<u32>,
@@ -37,6 +43,7 @@ struct AppState {
     lobby_ready: Vec<bool>,
     track: TrackId,
     results: Option<Vec<RaceResult>>,
+    best_lap: Option<BestLap>,
     server_msg: Option<String>,
     connected: bool,
 }
@@ -57,6 +64,7 @@ impl AppState {
             lobby_ready: vec![],
             track: TrackId::default(),
             results: None,
+            best_lap: None,
             server_msg: None,
             connected: false,
         }
@@ -67,43 +75,66 @@ impl AppState {
     }
 }
 
+/// Driving-key state. Two modes:
+///   - enhanced: the terminal reports real press/release (Kitty keyboard
+///     protocol) → exact held state, zero repeat-gap stutter.
+///   - fallback: only key-repeat events arrive, so a key counts as "held" for
+///     KEY_HOLD_MS after its last event (the classic terminal hack).
 struct Input {
-    last_throttle: Option<Instant>,
-    last_brake: Option<Instant>,
-    last_left: Option<Instant>,
-    last_right: Option<Instant>,
+    enhanced: bool,
+    held: [bool; 5],
+    last: [Option<Instant>; 5],
 }
 
+const KEY_THROTTLE: usize = 0;
+const KEY_BRAKE: usize = 1;
+const KEY_LEFT: usize = 2;
+const KEY_RIGHT: usize = 3;
+const KEY_DRIFT: usize = 4;
+
 impl Input {
-    fn new() -> Self {
+    fn new(enhanced: bool) -> Self {
         Self {
-            last_throttle: None,
-            last_brake: None,
-            last_left: None,
-            last_right: None,
+            enhanced,
+            held: [false; 5],
+            last: [None; 5],
         }
     }
-    fn mark(&mut self, key: KeyCode) {
-        let now = Instant::now();
-        match key {
-            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => self.last_throttle = Some(now),
-            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => self.last_brake = Some(now),
-            KeyCode::Left | KeyCode::Char('a') | KeyCode::Char('A') => self.last_left = Some(now),
-            KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => self.last_right = Some(now),
-            _ => {}
+    fn slot(key: KeyCode) -> Option<usize> {
+        Some(match key {
+            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => KEY_THROTTLE,
+            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => KEY_BRAKE,
+            KeyCode::Left | KeyCode::Char('a') | KeyCode::Char('A') => KEY_LEFT,
+            KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => KEY_RIGHT,
+            KeyCode::Char('x') | KeyCode::Char('X') => KEY_DRIFT,
+            _ => return None,
+        })
+    }
+    fn on_key(&mut self, key: KeyCode, kind: KeyEventKind) {
+        let Some(i) = Self::slot(key) else { return };
+        match kind {
+            KeyEventKind::Press | KeyEventKind::Repeat => {
+                self.held[i] = true;
+                self.last[i] = Some(Instant::now());
+            }
+            KeyEventKind::Release => self.held[i] = false,
         }
     }
     fn snapshot(&self) -> InputState {
         let now = Instant::now();
-        let live = |t: Option<Instant>| match t {
-            Some(t) => now.duration_since(t) < Duration::from_millis(KEY_HOLD_MS),
-            None => false,
+        let on = |i: usize| {
+            if self.enhanced {
+                self.held[i]
+            } else {
+                matches!(self.last[i], Some(t) if now.duration_since(t) < Duration::from_millis(KEY_HOLD_MS))
+            }
         };
         InputState {
-            throttle: live(self.last_throttle),
-            brake: live(self.last_brake),
-            left: live(self.last_left),
-            right: live(self.last_right),
+            throttle: on(KEY_THROTTLE),
+            brake: on(KEY_BRAKE),
+            left: on(KEY_LEFT),
+            right: on(KEY_RIGHT),
+            drift: on(KEY_DRIFT),
         }
     }
 }
@@ -179,14 +210,21 @@ fn finish_color(d: f32, along: f32) -> RGB {
     }
 }
 
+/// Texels per world unit in the baked top-down track texture. Higher = crisper
+/// road edges and kerbs once the Mode 7 sampler magnifies nearby ground.
+const TEX_SCALE: usize = 3;
+const TEX_W: usize = GAME_W as usize * TEX_SCALE;
+const TEX_H: usize = GAME_H as usize * TEX_SCALE;
+
 fn build_track_pixels(track: &Track) -> Vec<RGB> {
-    let w = GAME_W as usize;
-    let h = GAME_H as usize;
-    let mut buf = vec![RGB(0, 0, 0); w * h];
+    let mut buf = vec![RGB(0, 0, 0); TEX_W * TEX_H];
     let total = track.total_length();
-    for y in 0..h {
-        for x in 0..w {
-            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+    for y in 0..TEX_H {
+        for x in 0..TEX_W {
+            let p = Vec2::new(
+                (x as f32 + 0.5) / TEX_SCALE as f32,
+                (y as f32 + 0.5) / TEX_SCALE as f32,
+            );
             let (d, along) = track.info(p);
             let surface = if d <= track.road_half {
                 Surface::Road
@@ -206,7 +244,7 @@ fn build_track_pixels(track: &Track) -> Vec<RGB> {
                     color = finish_color(d, line_a);
                 }
             }
-            buf[y * w + x] = color;
+            buf[y * TEX_W + x] = color;
         }
     }
     buf
@@ -231,38 +269,25 @@ struct Camera {
 }
 
 impl Camera {
-    fn for_kart(k: &Kart) -> Self {
-        let chase = 5.5;
-        let pos = Vec2::new(
-            k.pos.x - chase * k.angle.cos(),
-            k.pos.y - chase * k.angle.sin(),
-        );
+    /// Camera at an explicit world pose, projecting onto a `w`×`h` pixel canvas.
+    /// Focal length tracks the canvas height so the vertical geometry (and thus
+    /// the SNES chase-cam feel) is identical at every terminal size; wider
+    /// terminals simply see a wider field of view.
+    fn at(pos: Vec2, angle: f32, w: i32, h: i32) -> Self {
         Self {
             pos,
-            angle: k.angle,
+            angle,
             height: 4.0,
-            focal: 40.0,
-            horizon_y: 20.0,
-            screen_w: GAME_W as i32,
-            screen_h: GAME_H as i32,
+            focal: h as f32 * (2.0 / 3.0),
+            horizon_y: h as f32 / 3.0,
+            screen_w: w,
+            screen_h: h,
         }
     }
-    fn lobby_default(track: &Track) -> Self {
-        // Sit just behind the start line, looking down the track's forward heading.
-        let chase = 5.5;
-        let pos = Vec2::new(
-            track.start.x - chase * track.start_angle.cos(),
-            track.start.y - chase * track.start_angle.sin(),
-        );
-        Self {
-            pos,
-            angle: track.start_angle,
-            height: 4.0,
-            focal: 40.0,
-            horizon_y: 20.0,
-            screen_w: GAME_W as i32,
-            screen_h: GAME_H as i32,
-        }
+    /// One canvas pixel ≈ this many "classic" (120×60) pixels — scales sprite
+    /// size clamps and HUD chrome so they stay proportional at any resolution.
+    fn unit(&self) -> f32 {
+        (self.screen_h as f32 / 60.0).max(0.75)
     }
     fn project(&self, w: Vec2) -> Option<(f32, f32, f32)> {
         let dx = w.x - self.pos.x;
@@ -280,7 +305,7 @@ impl Camera {
     }
 }
 
-fn sky_color(sx: i32, sy: i32, horizon_y: i32) -> RGB {
+fn sky_color(sx: i32, sy: i32, horizon_y: i32, screen_w: i32) -> RGB {
     let t = (sy as f32 / horizon_y.max(1) as f32).clamp(0.0, 1.0);
     let top = RGB(20, 38, 92);
     let mid = RGB(78, 132, 210);
@@ -297,13 +322,14 @@ fn sky_color(sx: i32, sy: i32, horizon_y: i32) -> RGB {
     }
     // A single warm sun blob on the right side, only visible high up.
     if t < 0.4 {
-        let sun_x = 92.0;
-        let sun_y = 6.0;
+        let sun_x = screen_w as f32 * 0.77;
+        let sun_y = horizon_y as f32 * 0.3;
+        let sun_r = (horizon_y as f32 * 0.18).max(2.5);
         let dx = sx as f32 - sun_x;
         let dy = sy as f32 - sun_y;
         let r = (dx * dx + dy * dy).sqrt();
-        if r < 3.5 {
-            let glow = (1.0 - r / 3.5).clamp(0.0, 1.0);
+        if r < sun_r {
+            let glow = (1.0 - r / sun_r).clamp(0.0, 1.0);
             return c.mix(RGB(255, 230, 150), glow * 0.85);
         }
     }
@@ -458,47 +484,52 @@ fn icon_color(c: u8) -> Option<RGB> {
 // -------- Pixel canvas widget (half-block renderer) --------
 
 struct PixelCanvas {
-    pixels: Vec<RGB>, // GAME_W * GAME_H, row-major
+    w: i32,
+    h: i32,
+    pixels: Vec<RGB>, // w * h, row-major — sized to the actual terminal
 }
 
 impl PixelCanvas {
-    fn blank() -> Self {
+    fn new(w: i32, h: i32) -> Self {
         Self {
-            pixels: vec![RGB(0, 0, 0); (GAME_W as usize) * (GAME_H as usize)],
+            w,
+            h,
+            pixels: vec![RGB(0, 0, 0); (w as usize) * (h as usize)],
         }
+    }
+    /// Pixel-art HUD chrome scale for this resolution (1 at the classic 120×60).
+    fn hud_scale(&self) -> i32 {
+        ((self.h as f32) / 72.0).round().max(1.0) as i32
     }
     fn put(&mut self, x: i32, y: i32, c: RGB) {
-        if x < 0 || y < 0 {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;
         }
-        let (x, y) = (x as usize, y as usize);
-        if x >= GAME_W as usize || y >= GAME_H as usize {
-            return;
-        }
-        self.pixels[y * GAME_W as usize + x] = c;
+        self.pixels[(y * self.w + x) as usize] = c;
     }
     fn get(&self, x: i32, y: i32) -> RGB {
-        if x < 0 || y < 0 || x >= GAME_W as i32 || y >= GAME_H as i32 {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return RGB(0, 0, 0);
         }
-        self.pixels[y as usize * GAME_W as usize + x as usize]
+        self.pixels[(y * self.w + x) as usize]
     }
 
     fn sample_track_bilinear(track: &[RGB], wx: f32, wy: f32) -> RGB {
-        // Bilinear interpolation with edge clamping (preserves softer kerbs at distance).
-        let max_x = (GAME_W as i32 - 1).max(0);
-        let max_y = (GAME_H as i32 - 1).max(0);
-        let ix = (wx.floor() as i32).clamp(0, max_x);
-        let iy = (wy.floor() as i32).clamp(0, max_y);
+        // World → texel coords, bilinear with edge clamping.
+        let tx = wx * TEX_SCALE as f32 - 0.5;
+        let ty = wy * TEX_SCALE as f32 - 0.5;
+        let max_x = (TEX_W as i32 - 1).max(0);
+        let max_y = (TEX_H as i32 - 1).max(0);
+        let ix = (tx.floor() as i32).clamp(0, max_x);
+        let iy = (ty.floor() as i32).clamp(0, max_y);
         let ix1 = (ix + 1).min(max_x);
         let iy1 = (iy + 1).min(max_y);
-        let fx = (wx - ix as f32).clamp(0.0, 1.0);
-        let fy = (wy - iy as f32).clamp(0.0, 1.0);
-        let w_usize = GAME_W as usize;
-        let c00 = track[iy as usize * w_usize + ix as usize];
-        let c10 = track[iy as usize * w_usize + ix1 as usize];
-        let c01 = track[iy1 as usize * w_usize + ix as usize];
-        let c11 = track[iy1 as usize * w_usize + ix1 as usize];
+        let fx = (tx - ix as f32).clamp(0.0, 1.0);
+        let fy = (ty - iy as f32).clamp(0.0, 1.0);
+        let c00 = track[iy as usize * TEX_W + ix as usize];
+        let c10 = track[iy as usize * TEX_W + ix1 as usize];
+        let c01 = track[iy1 as usize * TEX_W + ix as usize];
+        let c11 = track[iy1 as usize * TEX_W + ix1 as usize];
         let top = c00.mix(c10, fx);
         let bot = c01.mix(c11, fx);
         top.mix(bot, fy)
@@ -509,25 +540,28 @@ impl PixelCanvas {
         let w = cam.screen_w;
         let h = cam.screen_h;
         let horizon = cam.horizon_y as i32;
+        let su = cam.unit();
         let c = cam.angle.cos();
         let s = cam.angle.sin();
-        // Mountain ridge sits in the band [horizon-6, horizon] and pans with cam angle
-        // for a cheap parallax effect.
-        let mountain_band: i32 = 6;
+        // Mountain ridge sits in a band above the horizon and pans with cam angle
+        // for a cheap parallax effect. Ridge frequencies are in "classic" pixel
+        // units so the skyline shape is resolution-independent.
+        let mountain_band: i32 = (6.0 * su).round() as i32;
         let pan = cam.angle * 80.0;
         for sy in 0..h {
             if sy < horizon {
                 for sx in 0..w {
-                    let mut col = sky_color(sx, sy, horizon);
+                    let mut col = sky_color(sx, sy, horizon, w);
                     // Mountain test: build a ridge height function of sx (offset by pan)
                     // and check whether this pixel is below it.
                     if sy >= horizon - mountain_band {
-                        let u = sx as f32 + pan;
+                        let u = sx as f32 / su + pan;
                         let ridge = ((u * 0.18).sin() * 1.8
                             + (u * 0.07).cos() * 2.4
                             + (u * 0.31).sin() * 0.9)
-                            .max(0.0);
-                        let ridge_top = horizon as f32 - 2.0 - ridge;
+                            .max(0.0)
+                            * su;
+                        let ridge_top = horizon as f32 - 2.0 * su - ridge;
                         if (sy as f32) >= ridge_top {
                             let t = (sy as f32 - ridge_top) / (mountain_band as f32);
                             let near = RGB(52, 46, 92);
@@ -542,7 +576,7 @@ impl PixelCanvas {
             let py = sy as f32 - cam.horizon_y;
             if py <= 0.5 {
                 for sx in 0..w {
-                    self.put(sx, sy, sky_color(sx, sy, horizon));
+                    self.put(sx, sy, sky_color(sx, sy, horizon, w));
                 }
                 continue;
             }
@@ -570,6 +604,7 @@ impl PixelCanvas {
     /// slightly above the road, scaled by distance, only if active. The `?` glyph
     /// cycles through a rainbow palette at ~3 Hz like SMK's chromatic flash.
     fn render_item_boxes(&mut self, boxes: &[ItemBox], cam: &Camera, t: f32) {
+        let su = cam.unit();
         let mut proj: Vec<(usize, f32, f32, f32)> = boxes
             .iter()
             .enumerate()
@@ -591,9 +626,10 @@ impl PixelCanvas {
         ];
         for (i, sx, sy, z) in proj {
             let id = boxes[i].id;
-            let s = (cam.focal / z).clamp(0.5, 12.0);
+            let s = (cam.focal / z).clamp(0.5 * su, 12.0 * su);
             // Big and clamped so far-away boxes never shrink to a single dot.
-            let half = ((2.3 * s).round() as i32).clamp(4, 9);
+            let half = ((2.3 * s).round() as i32)
+                .clamp((4.0 * su).round() as i32, (9.0 * su).round() as i32);
             let bob = (t * 2.2 + id as f32 * 0.5).sin() * (s * 0.18);
             let cx = sx.round() as i32;
             let cy = (sy + bob).round() as i32 - half - 2;
@@ -668,9 +704,10 @@ impl PixelCanvas {
             }
 
             // Rainbow `?` in the middle (always visible since min half is 4).
-            let qx = cx - text_width("?", 1) / 2;
-            let qy = cy - 3;
-            self.draw_text(qx, qy, "?", glyph_color, Some(RGB(70, 55, 0)), 1);
+            let qs = (half / 5).max(1);
+            let qx = cx - text_width("?", qs) / 2;
+            let qy = cy - (GLYPH_H * qs) / 2;
+            self.draw_text(qx, qy, "?", glyph_color, Some(RGB(70, 55, 0)), qs);
 
             // Drop-shadow ellipse on the ground beneath the box.
             let shadow_y = sy.round() as i32 + 2;
@@ -690,7 +727,7 @@ impl PixelCanvas {
                 continue;
             }
             let Some((sx, sy, z)) = cam.project(*pos) else { continue; };
-            let s = (cam.focal / z).clamp(0.5, 12.0);
+            let s = (cam.focal / z).clamp(0.5 * cam.unit(), 12.0 * cam.unit());
             let alpha = (1.0 - age / 0.6).clamp(0.0, 1.0);
             let cx = sx.round() as i32;
             // Anchor the burst at where the floating box lived (slightly above ground).
@@ -741,7 +778,7 @@ impl PixelCanvas {
         proj.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
         for (i, sx, sy, z) in proj {
             let sh = &shells[i];
-            let s = (cam.focal / z).clamp(0.6, 10.0);
+            let s = (cam.focal / z).clamp(0.6 * cam.unit(), 10.0 * cam.unit());
             let r = (0.55 * s).round().max(1.0) as i32;
             let cx = sx.round() as i32;
             let spin = (t * 9.0 + sh.id as f32 * 0.7).sin() * (s * 0.18);
@@ -793,7 +830,7 @@ impl PixelCanvas {
             .collect();
         proj.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         for (sx, sy, z) in proj {
-            let s = (cam.focal / z).clamp(0.5, 9.0);
+            let s = (cam.focal / z).clamp(0.5 * cam.unit(), 9.0 * cam.unit());
             let hw = (0.7 * s).round().max(1.0) as i32;
             let hh = (0.3 * s).round().max(1.0) as i32;
             let cx = sx.round() as i32;
@@ -821,7 +858,9 @@ impl PixelCanvas {
         cam: &Camera,
         you: Option<u32>,
         lean_for: &std::collections::HashMap<u32, f32>,
+        t: f32,
     ) {
+        let su = cam.unit();
         let mut proj: Vec<(usize, f32, f32, f32)> = karts
             .iter()
             .enumerate()
@@ -837,7 +876,7 @@ impl PixelCanvas {
         for (i, sx, sy, z) in proj {
             let k = &karts[i];
             let omega = lean_for.get(&k.id).copied().unwrap_or(0.0).clamp(-1.4, 1.4);
-            let s = (cam.focal / z).clamp(0.6, 14.0);
+            let s = (cam.focal / z).clamp(0.6 * su, 14.0 * su);
             // Star buff: cycle the kart through the palette ~10 times/sec.
             let starred = k.star > 0.0;
             let star_phase = (k.star * 10.0) as u8;
@@ -912,13 +951,13 @@ impl PixelCanvas {
             }
 
             // Tail lights — small red dots at the bottom corners (visible from behind).
-            if s > 2.4 {
+            if s > 2.4 * su {
                 let red = RGB(245, 70, 50);
                 self.put(cx - body_hw + 1, cy + body_hh, red);
                 self.put(cx + body_hw - 1, cy + body_hh, red);
             }
             // Spoiler bar — single-row dark band just above the body, between wheels.
-            if s > 2.0 {
+            if s > 2.0 * su {
                 let sp_y = cy - body_hh - 1;
                 let half = body_hw - 1;
                 for dx in -half..=half {
@@ -927,7 +966,7 @@ impl PixelCanvas {
             }
 
             // Driver head — small lighter bump on top of the body.
-            if s > 1.6 {
+            if s > 1.6 * su {
                 let head_skew = (-omega * 1.8 * (max_skew as f32)).round() as i32;
                 let head_top = cy - body_hh - head_hh * 2 + 1;
                 for dy in 0..head_hh * 2 {
@@ -940,19 +979,19 @@ impl PixelCanvas {
                     }
                 }
                 // Tiny visor (dark pixel at center of head)
-                if s > 3.0 {
+                if s > 3.0 * su {
                     self.put(cx + head_skew, head_top + head_hh, RGB(20, 20, 30));
                 }
             }
 
             // Boost trail (when carrying speed or active mushroom).
-            if (k.boost > 0.0 || k.speed > 22.0) && s > 0.8 {
+            if (k.boost > 0.0 || k.speed > 22.0) && s > 0.8 * su {
                 for d in 1..=3 {
                     let trail_y = cy + body_hh + 1 + d;
                     let alpha = 0.6 / d as f32;
                     let cur = self.get(cx, trail_y);
                     self.put(cx, trail_y, cur.mix(RGB(255, 180, 70), alpha));
-                    if s > 3.0 {
+                    if s > 3.0 * su {
                         let cur = self.get(cx - 1, trail_y);
                         self.put(cx - 1, trail_y, cur.mix(RGB(255, 180, 70), alpha * 0.7));
                         let cur = self.get(cx + 1, trail_y);
@@ -961,8 +1000,30 @@ impl PixelCanvas {
                 }
             }
 
+            // Drift sparks — flicker at the rear wheels while sliding; color
+            // climbs white → cyan → orange as the mini-turbo charges.
+            if k.drift_dir != 0 && s > 0.8 * su {
+                let spark = if k.drift_charge >= DRIFT_SUPER_CHARGE {
+                    RGB(255, 150, 50)
+                } else if k.drift_charge >= DRIFT_MINI_CHARGE {
+                    RGB(90, 220, 255)
+                } else {
+                    RGB(245, 245, 250)
+                };
+                let n = hash_noise((t * 30.0) as i32, k.id as i32);
+                for (j, side) in [-1i32, 1].into_iter().enumerate() {
+                    let jitter = ((n >> (j * 4)) & 3) as i32 - 1;
+                    let px = cx + side * (body_hw + wheel_w) + jitter;
+                    let py = cy + body_hh + ((n >> (j * 4 + 2)) & 1) as i32;
+                    self.put(px, py, spark);
+                    if s > 3.0 * su {
+                        self.put(px + side, py + 1, spark.mix(RGB(255, 255, 255), 0.4));
+                    }
+                }
+            }
+
             // "You" chevron above the player's kart.
-            if Some(k.id) == you && s > 0.9 {
+            if Some(k.id) == you && s > 0.9 * su {
                 let ay = cy - body_hh - head_hh * 2 - 2;
                 let marker = RGB(255, 220, 60);
                 self.put(cx, ay, marker);
@@ -1045,7 +1106,8 @@ impl PixelCanvas {
 
     /// Draw a tiny pill-like POS chip at the top-left: just "1ST" colored by the player.
     fn draw_pos_banner(&mut self, place: u32, kart_color: RGB) {
-        let (x, y, w, h) = (2, 2, 18, 9);
+        let hs = self.hud_scale();
+        let (x, y, w, h) = (2, 2, 18 * hs, 7 * hs + 2);
         let dark = RGB(20, 22, 48);
         let gold = RGB(252, 220, 60);
         self.panel(x, y, w, h, dark, gold);
@@ -1056,45 +1118,80 @@ impl PixelCanvas {
             _ => "TH",
         };
         let txt = format!("{}{}", place, suffix);
-        let tx = x + (w - text_width(&txt, 1)) / 2;
+        let tx = x + (w - text_width(&txt, hs)) / 2;
         let ty = y + 1;
-        self.draw_text(tx, ty, &txt, kart_color, Some(RGB(8, 8, 18)), 1);
+        self.draw_text(tx, ty, &txt, kart_color, Some(RGB(8, 8, 18)), hs);
     }
 
     fn draw_lap_banner(&mut self, lap: u32, total: u32) {
-        let (w, h) = (18, 9);
-        let x = (GAME_W as i32) - w - 2;
+        let hs = self.hud_scale();
+        let (w, h) = (26 * hs, 7 * hs + 2);
+        let x = self.w - w - 2;
         let y = 2;
         let dark = RGB(20, 22, 48);
         let gold = RGB(252, 220, 60);
         self.panel(x, y, w, h, dark, gold);
-        let txt = format!("L{}/{}", lap, total);
-        let tx = x + (w - text_width(&txt, 1)) / 2;
+        let txt = format!("LAP{}/{}", lap, total);
+        let tx = x + (w - text_width(&txt, hs)) / 2;
         let ty = y + 1;
-        self.draw_text(tx, ty, &txt, gold, Some(RGB(8, 8, 18)), 1);
+        self.draw_text(tx, ty, &txt, gold, Some(RGB(8, 8, 18)), hs);
     }
 
     /// Plain pixel text time at top-center — no panel, less heavy.
     fn draw_time_banner(&mut self, seconds: f32) {
+        let hs = self.hud_scale();
         let m = (seconds / 60.0) as u32;
         let s = seconds - (m as f32 * 60.0);
         let txt = format!("{:02}:{:05.2}", m, s);
-        let tw = text_width(&txt, 1);
-        let x = ((GAME_W as i32) - tw) / 2;
+        let tw = text_width(&txt, hs);
+        let x = (self.w - tw) / 2;
         let y = 3;
-        self.draw_text(x, y, &txt, RGB(245, 245, 250), Some(RGB(10, 10, 30)), 1);
+        self.draw_text(x, y, &txt, RGB(245, 245, 250), Some(RGB(10, 10, 30)), hs);
+    }
+
+    /// Last + best lap, small text in the bottom-left corner above the speed bar.
+    fn draw_lap_times(&mut self, lap_times: &[f32]) {
+        let Some(last) = lap_times.last() else { return };
+        let hs = self.hud_scale();
+        let best = lap_times.iter().copied().fold(f32::MAX, f32::min);
+        let y = self.h - 2 * hs - 2 - 18 * hs;
+        let fmt = |t: f32| format!("{:05.2}", t);
+        self.draw_text(
+            2,
+            y,
+            &format!("LAST {}", fmt(*last)),
+            RGB(220, 225, 240),
+            Some(RGB(10, 10, 20)),
+            hs,
+        );
+        self.draw_text(
+            2,
+            y + 8 * hs,
+            &format!("BEST {}", fmt(best)),
+            RGB(252, 220, 60),
+            Some(RGB(10, 10, 20)),
+            hs,
+        );
     }
 
     /// Render a 7×7 pixel-art icon centered at (cx, cy).
-    fn draw_icon(&mut self, cx: i32, cy: i32, icon: Icon) {
-        let h = icon.len() as i32;
-        let w = icon.first().map(|r| r.len()).unwrap_or(0) as i32;
+    fn draw_icon(&mut self, cx: i32, cy: i32, icon: Icon, scale: i32) {
+        let h = icon.len() as i32 * scale;
+        let w = icon.first().map(|r| r.len()).unwrap_or(0) as i32 * scale;
         let half_w = w / 2;
         let half_h = h / 2;
         for (row, line) in icon.iter().enumerate() {
             for (col, &ch) in line.iter().enumerate() {
                 if let Some(color) = icon_color(ch) {
-                    self.put(cx + col as i32 - half_w, cy + row as i32 - half_h, color);
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            self.put(
+                                cx + col as i32 * scale + dx - half_w,
+                                cy + row as i32 * scale + dy - half_h,
+                                color,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1103,23 +1200,25 @@ impl PixelCanvas {
     /// Item slot — top-center small box, only drawn when the player has an item.
     /// Renders the 7×7 pixel-art icon for the carried item (no letters).
     fn draw_item_slot(&mut self, icon: Icon) {
-        let (w, h) = (13, 13);
-        let x = ((GAME_W as i32) - w) / 2;
-        let y = 12;
+        let hs = self.hud_scale();
+        let (w, h) = (13 * hs, 13 * hs);
+        let x = (self.w - w) / 2;
+        let y = 4 + 8 * hs;
         let dark = RGB(20, 22, 48);
         let border = RGB(245, 245, 248);
         self.panel(x, y, w, h, dark, border);
         let cx = x + w / 2;
         let cy = y + h / 2;
-        self.draw_icon(cx, cy, icon);
+        self.draw_icon(cx, cy, icon, hs);
     }
 
     /// Thin horizontal speed bar at the very bottom of the playfield.
     /// Color goes green → yellow → red as speed approaches max.
     fn draw_speed_bar(&mut self, speed: f32, max_speed: f32) {
-        let bar_w = 46;
+        let hs = self.hud_scale();
+        let bar_w = 46 * hs;
         let x = 2;
-        let y = (GAME_H as i32) - 3;
+        let y = self.h - 2 - hs;
         // Backing
         for dx in -1..=bar_w {
             self.put(x + dx, y - 1, RGB(245, 245, 250));
@@ -1145,14 +1244,14 @@ impl PixelCanvas {
         }
         // Tiny "KM/H" label to the right of the bar
         let label_x = x + bar_w + 3;
-        self.draw_text(label_x, y - 2, "KMH", RGB(180, 200, 230), Some(RGB(10, 10, 20)), 1);
+        self.draw_text(label_x, y - 2 * hs, "KMH", RGB(180, 200, 230), Some(RGB(10, 10, 20)), hs);
     }
 
     fn draw_minimap(&mut self, track: &Track, karts: &[Kart], you: Option<u32>, boxes: &[ItemBox], time: f32) {
-        let mm_w = 30;
-        let mm_h = 14;
-        let mm_x = (GAME_W as i32) - mm_w - 2;
-        let mm_y = (GAME_H as i32) - mm_h - 5;
+        let mm_w = (self.w / 4).clamp(30, 72);
+        let mm_h = mm_w * 7 / 15;
+        let mm_x = self.w - mm_w - 2;
+        let mm_y = self.h - mm_h - 5;
         let dark = RGB(16, 24, 48);
         let border = RGB(245, 245, 248);
         self.panel(mm_x, mm_y, mm_w, mm_h, dark, border);
@@ -1225,10 +1324,11 @@ impl PixelCanvas {
     /// F1-style 3-bulb starting light. `lights_on` ∈ 0..=3 is how many red bulbs
     /// are illuminated. When `all_green` is true the whole row flashes green.
     fn draw_traffic_light(&mut self, lights_on: u32, all_green: bool, time_in_state: f32) {
-        let r = 4;
-        let spacing = 12;
-        let cy = 18;
-        let cx_center = (GAME_W as i32) / 2;
+        let hs = self.hud_scale();
+        let r = 4 * hs;
+        let spacing = 12 * hs;
+        let cy = self.h * 3 / 10;
+        let cx_center = self.w / 2;
         let cx_left = cx_center - spacing;
         let cx_right = cx_center + spacing;
         let centers = [cx_left, cx_center, cx_right];
@@ -1246,9 +1346,9 @@ impl PixelCanvas {
         // countdown. Disappears so it doesn't compete with the lights.
         if !all_green && lights_on == 0 {
             let label = "READY";
-            let tw = text_width(label, 1);
-            let lx = (GAME_W as i32 - tw) / 2;
-            self.draw_text(lx, h_y - 9, label, RGB(252, 220, 60), Some(RGB(10, 10, 20)), 1);
+            let tw = text_width(label, hs);
+            let lx = (self.w - tw) / 2;
+            self.draw_text(lx, h_y - 9 * hs, label, RGB(252, 220, 60), Some(RGB(10, 10, 20)), hs);
         }
 
         // Pulsing GO state: brighten in waves.
@@ -1309,12 +1409,13 @@ impl PixelCanvas {
     }
 
     fn draw_title_logo(&mut self) {
-        // "MULTIBLEX" at scale 2: text_width = 9 chars * 6 * 2 - 2 = 106px (fits in 120w).
+        // "MULTIBLEX" is 9 glyphs → 53*scale px wide; pick the largest scale
+        // that leaves a margin at this canvas width.
         let text = "MULTIBLEX";
-        let scale = 2;
+        let scale = (((self.w as f32) * 0.85 / 53.0).floor() as i32).clamp(1, 5);
         let tw = text_width(text, scale);
-        let x = ((GAME_W as i32) - tw) / 2;
-        let y = 8;
+        let x = (self.w - tw) / 2;
+        let y = self.h * 2 / 15;
         let chars: Vec<char> = text.chars().collect();
         for (i, ch) in chars.iter().enumerate() {
             let (r, g, b) = color_for(i as u8);
@@ -1322,9 +1423,9 @@ impl PixelCanvas {
             self.draw_text(cx, y, &ch.to_string(), RGB(r, g, b), Some(RGB(10, 10, 20)), scale);
         }
         let sub = "KART RACING";
-        let sscale = 1;
+        let sscale = (scale / 2).max(1);
         let sw = text_width(sub, sscale);
-        let sx = ((GAME_W as i32) - sw) / 2;
+        let sx = (self.w - sw) / 2;
         self.draw_text(
             sx,
             y + GLYPH_H * scale + 3,
@@ -1340,10 +1441,10 @@ impl Widget for &PixelCanvas {
     fn render(self, area: Rect, buf: &mut Buffer) {
         // Center the playfield inside the given area. Use half-block rendering:
         // each terminal row = 2 pixel rows.
-        let pix_w = GAME_W as usize;
-        let pix_h = GAME_H as usize;
-        let need_cols = pix_w as u16;
-        let need_rows = (pix_h as u16 + 1) / 2;
+        let pix_w = self.w as usize;
+        let pix_h = self.h as usize;
+        let need_cols = (pix_w as u16).min(area.width);
+        let need_rows = ((pix_h as u16 + 1) / 2).min(area.height);
         let x0 = area.x + area.width.saturating_sub(need_cols) / 2;
         let y0 = area.y + area.height.saturating_sub(need_rows) / 2;
         for ry in 0..need_rows {
@@ -1376,6 +1477,7 @@ enum NetEvent {
 async fn net_task(
     addr: String,
     name: String,
+    room: String,
     mut input_rx: mpsc::UnboundedReceiver<ClientMsg>,
     out_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<()> {
@@ -1392,7 +1494,7 @@ async fn net_task(
     let (read, mut write) = stream.into_split();
 
     // Send Join immediately.
-    let join = ClientMsg::Join { name };
+    let join = ClientMsg::Join { name, room };
     let s = serde_json::to_string(&join)?;
     if let Err(e) = write.write_all(s.as_bytes()).await {
         let _ = out_tx.send(NetEvent::Disconnected(format!("send Join failed: {e}")));
@@ -1538,12 +1640,12 @@ fn draw_hud(frame: &mut Frame, area: Rect, state: &AppState) {
     if n_humans + n_bots > 0 {
         spans.push(Span::raw(format!("  {n_humans} 󿀀 + {n_bots} bot")));
     }
-    spans.push(Span::raw("                ↑ throttle  ↓ brake  ←/→ steer  Q quit").gray());
+    spans.push(Span::raw("        ↑ gas  ↓ brake  ←/→ steer  X drift  SPACE item  R respawn  Q quit").gray());
     let para = Paragraph::new(Line::from(spans));
     frame.render_widget(para, inner);
 }
 
-fn draw_lobby_overlay(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_lobby_overlay(frame: &mut Frame, area: Rect, state: &AppState, room: &str) {
     // Center a panel
     let w = 60.min(area.width.saturating_sub(4));
     let h = (state.lobby_names.len() as u16 + 12).min(area.height.saturating_sub(4));
@@ -1578,6 +1680,20 @@ fn draw_lobby_overlay(frame: &mut Frame, area: Rect, state: &AppState) {
         Line::from(" Press SPACE when you're ready. Race starts when all humans ready.".gray()),
         Line::from(""),
     ];
+    if !room.is_empty() {
+        lines.insert(
+            0,
+            Line::from(vec![
+                Span::styled("  Room:     ", Style::default().fg(Color::Rgb(150, 150, 160))),
+                Span::styled(
+                    room.to_uppercase(),
+                    Style::default()
+                        .fg(Color::Rgb(255, 200, 120))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        );
+    }
     for (i, name) in state.lobby_names.iter().enumerate() {
         let ready = state.lobby_ready.get(i).copied().unwrap_or(false);
         let mark = if ready { "✓" } else { "·" };
@@ -1592,15 +1708,20 @@ fn draw_lobby_overlay(frame: &mut Frame, area: Rect, state: &AppState) {
         lines.push(Line::from(" waiting for players…".gray()));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(" ↑/W throttle    ↓/S brake    ←/→ steer".gray()));
-    lines.push(Line::from(" Q/Esc quit".gray()));
+    lines.push(Line::from(" ↑/W throttle   ↓/S brake   ←/→ steer   X drift".gray()));
+    lines.push(Line::from(" SPACE item   R respawn   Q/Esc quit".gray()));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_results_overlay(frame: &mut Frame, area: Rect, results: &[RaceResult]) {
-    let w = 60.min(area.width.saturating_sub(4));
-    let h = (results.len() as u16 + 6).min(area.height.saturating_sub(4));
+fn draw_results_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    results: &[RaceResult],
+    best_lap: Option<&BestLap>,
+) {
+    let w = 64.min(area.width.saturating_sub(4));
+    let h = (results.len() as u16 + 8).min(area.height.saturating_sub(4));
     let x = area.x + (area.width - w) / 2;
     let y = area.y + (area.height - h) / 2;
     let r = Rect { x, y, width: w, height: h };
@@ -1626,11 +1747,20 @@ fn draw_results_overlay(frame: &mut Frame, area: Rect, results: &[RaceResult]) {
         };
         let bot_tag = if res.is_bot { " [bot]" } else { "" };
         lines.push(Line::from(format!(
-            " {} {}  {:<18}{:>10}",
+            " {} {}  {:<18}{:>10}  {:>4} pts",
             medal,
             place_label(res.place),
             format!("{}{}", res.name, bot_tag),
-            time_str
+            time_str,
+            res.points,
+        )));
+    }
+    if let Some(bl) = best_lap {
+        lines.push(Line::from(""));
+        let record = if bl.track_record { "  ★ NEW TRACK RECORD!" } else { "" };
+        lines.push(Line::from(Span::styled(
+            format!(" Fastest lap: {} — {}{}", fmt_time(bl.time), bl.name, record),
+            Style::default().fg(Color::Rgb(255, 220, 80)),
         )));
     }
     lines.push(Line::from(""));
@@ -1661,11 +1791,7 @@ fn draw_disconnected(frame: &mut Frame, area: Rect, reason: &str) {
 }
 
 fn draw_too_small(frame: &mut Frame, area: Rect) {
-    let needed = format!(
-        "terminal too small — need at least {} cols × {} rows",
-        GAME_W as u16 + 4,
-        (GAME_H as u16 / 2) + 8
-    );
+    let needed = "terminal too small — need at least 60 cols × 18 rows".to_string();
     let para = Paragraph::new(vec![
         Line::from(needed),
         Line::from("(resize your window and the game will appear)".gray()),
@@ -1678,16 +1804,19 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
 
 async fn run_app(
     mut terminal: Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    enhanced_keys: bool,
     server: String,
     name: String,
+    room: String,
 ) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<NetEvent>();
 
     let net_addr = server.clone();
     let net_name = name.clone();
+    let net_room = room.clone();
     let net_handle = tokio::spawn(async move {
-        if let Err(e) = net_task(net_addr, net_name, cmd_rx, ev_tx).await {
+        if let Err(e) = net_task(net_addr, net_name, net_room, cmd_rx, ev_tx).await {
             eprintln!("net task error: {e}");
         }
     });
@@ -1698,7 +1827,7 @@ async fn run_app(
     let mut current_track = TrackId::default();
     let mut track = Track::from_id(current_track);
     let mut track_pixels = build_track_pixels(&track);
-    let mut input = Input::new();
+    let mut input = Input::new(enhanced_keys);
 
     let mut last_input_send = Instant::now();
     let mut last_sent_input = InputState::default();
@@ -1723,7 +1852,28 @@ async fn run_app(
     let mut prev_box_active: HashMap<u32, bool> = HashMap::new();
     let mut pickup_bursts: Vec<(Vec2, f32)> = Vec::new();
 
-    loop {
+    // Netcode smoothing:
+    //   - `predicted`: the local kart simulated every frame with shared physics
+    //     and gently reconciled toward the authoritative server state.
+    //   - prev/cur snapshot pair: remote karts render interpolated between the
+    //     last two server states, so 30 Hz ticks become fluid 60 fps motion.
+    let mut predicted: Option<Kart> = None;
+    let mut prev_snap: (Instant, Vec<Kart>) = (Instant::now(), Vec::new());
+    let mut cur_snap: (Instant, Vec<Kart>) = (Instant::now(), Vec::new());
+
+    // Chase camera with smoothed heading (and a touch of speed-based pull-back).
+    let mut cam_angle: f32 = track.start_angle;
+
+    let mut last_frame = Instant::now();
+    'main: loop {
+        // Frame pacing: wait for input or the ~60 fps deadline, whichever first.
+        let elapsed = last_frame.elapsed();
+        if elapsed < Duration::from_millis(16) {
+            let _ = event::poll(Duration::from_millis(16) - elapsed)?;
+        }
+        let frame_dt = last_frame.elapsed().as_secs_f32().min(0.1);
+        last_frame = Instant::now();
+
         // Drain net events
         while let Ok(ev) = ev_rx.try_recv() {
             let mut s = state.lock().unwrap();
@@ -1749,6 +1899,7 @@ async fn run_app(
                         shells,
                         lightning_flash,
                     } => {
+                        prev_snap = std::mem::replace(&mut cur_snap, (Instant::now(), karts.clone()));
                         s.time = time;
                         s.race_state = race_state;
                         s.countdown = countdown;
@@ -1762,8 +1913,9 @@ async fn run_app(
                             s.results = None;
                         }
                     }
-                    ServerMsg::Finished { results } => {
+                    ServerMsg::Finished { results, best_lap } => {
                         s.results = Some(results);
+                        s.best_lap = best_lap;
                     }
                     ServerMsg::Bye { reason } => {
                         s.server_msg = Some(reason);
@@ -1777,42 +1929,49 @@ async fn run_app(
             }
         }
 
-        // Input
-        if event::poll(Duration::from_millis(16))? {
+        // Input — drain everything pending so held keys never lag the render.
+        while event::poll(Duration::ZERO)? {
             match event::read()? {
-                Event::Key(key) => {
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                        match key.code {
-                            KeyCode::Char('q') | KeyCode::Esc => break,
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                            KeyCode::Char(' ') => {
-                                let s = state.lock().unwrap();
-                                match s.race_state {
-                                    RaceState::Waiting => {
-                                        let _ = cmd_tx.send(ClientMsg::Ready);
-                                    }
-                                    RaceState::Racing => {
-                                        let _ = cmd_tx.send(ClientMsg::UseItem);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            // Map picker — cycle circuits while in the lobby.
-                            KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Tab => {
-                                let s = state.lock().unwrap();
-                                if s.race_state == RaceState::Waiting {
-                                    let pick = if matches!(key.code, KeyCode::Char('[')) {
-                                        s.track.prev()
-                                    } else {
-                                        s.track.next()
-                                    };
-                                    let _ = cmd_tx.send(ClientMsg::SelectTrack(pick));
-                                }
-                            }
-                            other => input.mark(other),
+                Event::Key(key) => match key.kind {
+                    KeyEventKind::Press | KeyEventKind::Repeat => match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break 'main,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break 'main
                         }
-                    }
-                }
+                        KeyCode::Char(' ') => {
+                            let s = state.lock().unwrap();
+                            match s.race_state {
+                                RaceState::Waiting => {
+                                    let _ = cmd_tx.send(ClientMsg::Ready);
+                                }
+                                RaceState::Racing => {
+                                    let _ = cmd_tx.send(ClientMsg::UseItem);
+                                }
+                                _ => {}
+                            }
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            let s = state.lock().unwrap();
+                            if s.race_state == RaceState::Racing {
+                                let _ = cmd_tx.send(ClientMsg::Respawn);
+                            }
+                        }
+                        // Map picker — cycle circuits while in the lobby.
+                        KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Tab => {
+                            let s = state.lock().unwrap();
+                            if s.race_state == RaceState::Waiting {
+                                let pick = if matches!(key.code, KeyCode::Char('[')) {
+                                    s.track.prev()
+                                } else {
+                                    s.track.next()
+                                };
+                                let _ = cmd_tx.send(ClientMsg::SelectTrack(pick));
+                            }
+                        }
+                        other => input.on_key(other, key.kind),
+                    },
+                    KeyEventKind::Release => input.on_key(key.code, key.kind),
+                },
                 Event::Resize(_, _) => {
                     terminal.clear()?;
                 }
@@ -1820,15 +1979,10 @@ async fn run_app(
             }
         }
 
-        // Periodic input send
-        if last_input_send.elapsed() >= Duration::from_millis(40) {
+        // Input send: immediately on any change, plus a 100 ms heartbeat.
+        {
             let snap = input.snapshot();
-            if snap.throttle != last_sent_input.throttle
-                || snap.brake != last_sent_input.brake
-                || snap.left != last_sent_input.left
-                || snap.right != last_sent_input.right
-                || last_input_send.elapsed() >= Duration::from_millis(120)
-            {
+            if snap != last_sent_input || last_input_send.elapsed() >= Duration::from_millis(100) {
                 let _ = cmd_tx.send(ClientMsg::Input(snap));
                 last_sent_input = snap;
                 last_input_send = Instant::now();
@@ -1843,6 +1997,94 @@ async fn run_app(
             track = Track::from_id(current_track);
             track_pixels = build_track_pixels(&track);
         }
+
+        // --- Client-side prediction of the local kart. ---
+        let racing = snap.race_state == RaceState::Racing;
+        if racing {
+            if let Some(server_me) = snap.my_kart() {
+                if server_me.finished {
+                    predicted = Some(server_me.clone());
+                } else {
+                    let mut p = predicted.take().unwrap_or_else(|| server_me.clone());
+                    // Discrete/event state is server-authoritative.
+                    p.item = server_me.item;
+                    p.lap = server_me.lap;
+                    p.lap_times = server_me.lap_times.clone();
+                    p.place = server_me.place;
+                    p.finished = server_me.finished;
+                    p.star = server_me.star;
+                    if server_me.spin > p.spin + 0.05 {
+                        p.spin = server_me.spin; // a hit landed on the server
+                    }
+                    if server_me.boost > p.boost + 0.05 {
+                        p.boost = server_me.boost; // mushroom / mini-turbo confirmed
+                    }
+                    let ctx = StepCtx {
+                        track: &track,
+                        dt: frame_dt,
+                        race_started: true,
+                        external_steering: false,
+                    };
+                    step_kart(&mut p, &input.snapshot(), &ctx);
+                    // Reconcile gently toward the (slightly stale) server pose;
+                    // snap outright if we've diverged badly.
+                    let ex = server_me.pos.x - p.pos.x;
+                    let ey = server_me.pos.y - p.pos.y;
+                    if (ex * ex + ey * ey).sqrt() > 6.0 {
+                        p.pos = server_me.pos;
+                        p.angle = server_me.angle;
+                        p.speed = server_me.speed;
+                    } else {
+                        let k = 1.0 - (-frame_dt * 3.0).exp();
+                        p.pos.x += ex * k;
+                        p.pos.y += ey * k;
+                        p.angle += wrap_pi(server_me.angle - p.angle) * k;
+                        p.speed += (server_me.speed - p.speed) * k;
+                    }
+                    predicted = Some(p);
+                }
+            }
+        } else {
+            predicted = None;
+        }
+
+        // --- Build the display kart list: predicted self + interpolated rivals. ---
+        let now = Instant::now();
+        let snap_dt = (cur_snap.0 - prev_snap.0).as_secs_f32().clamp(0.02, 0.2);
+        let alpha = ((now - cur_snap.0).as_secs_f32() / snap_dt).clamp(0.0, 1.25);
+        let display_karts: Vec<Kart> = snap
+            .karts
+            .iter()
+            .map(|k| {
+                if racing && Some(k.id) == snap.you {
+                    if let Some(p) = &predicted {
+                        return p.clone();
+                    }
+                }
+                let mut out = k.clone();
+                if let (Some(a), Some(b)) = (
+                    prev_snap.1.iter().find(|q| q.id == k.id),
+                    cur_snap.1.iter().find(|q| q.id == k.id),
+                ) {
+                    out.pos.x = a.pos.x + (b.pos.x - a.pos.x) * alpha;
+                    out.pos.y = a.pos.y + (b.pos.y - a.pos.y) * alpha;
+                    out.angle = a.angle + wrap_pi(b.angle - a.angle) * alpha;
+                }
+                out
+            })
+            .collect();
+        // Shells fly fast and straight — extrapolate from their velocity.
+        let shell_age = (now - cur_snap.0).as_secs_f32().min(0.2);
+        let display_shells: Vec<Shell> = snap
+            .shells
+            .iter()
+            .map(|sh| {
+                let mut s2 = sh.clone();
+                s2.pos.x += s2.vel.x * shell_age;
+                s2.pos.y += s2.vel.y * shell_age;
+                s2
+            })
+            .collect();
 
         // --- Audio events: diff snapshots, emit one-shots, set drone freq. ---
         if let Some(a) = &audio {
@@ -1892,6 +2134,9 @@ async fn run_app(
                     (Some(Item::Star), None) => a.pickup(),
                     (Some(Item::Lightning), None) => a.boost(),
                     _ => {}
+                }
+                if prev.item == now.item && now.boost > prev.boost + 0.2 {
+                    a.boost(); // drift mini-turbo cashed in
                 }
                 if prev.spin == 0.0 && now.spin > 0.0 {
                     a.crash();
@@ -1982,12 +2227,27 @@ async fn run_app(
             prev_state_time = snap.time;
         }
 
+        // --- Smoothed chase camera: heading eases toward the kart's, and the
+        // chase distance stretches slightly with speed. ---
+        let me_display = snap
+            .you
+            .and_then(|id| display_karts.iter().find(|k| k.id == id));
+        let (target_pos, target_angle, target_speed) = match me_display {
+            Some(k) => (k.pos, k.angle, k.speed.abs()),
+            None => (track.start, track.start_angle, 0.0),
+        };
+        let ka = 1.0 - (-frame_dt * 9.0).exp();
+        cam_angle += wrap_pi(target_angle - cam_angle) * ka;
+        let chase_dist = 5.5 + target_speed * 0.035;
+        let cam_pos = Vec2::new(
+            target_pos.x - chase_dist * cam_angle.cos(),
+            target_pos.y - chase_dist * cam_angle.sin(),
+        );
+
         // Render
         terminal.draw(|frame| {
             let area = frame.area();
-            let need_cols = GAME_W as u16;
-            let need_rows = (GAME_H as u16 / 2) + 4;
-            if area.width < need_cols || area.height < need_rows {
+            if area.width < 60 || area.height < 18 {
                 draw_too_small(frame, area);
                 return;
             }
@@ -2001,18 +2261,18 @@ async fn run_app(
 
             draw_hud(frame, chunks[0], &snap);
 
-            // Build per-frame pixel canvas using Mode 7 perspective.
-            let cam = match snap.my_kart() {
-                Some(k) => Camera::for_kart(k),
-                None => Camera::lobby_default(&track),
-            };
-            let mut canvas = PixelCanvas::blank();
+            // Pixel canvas sized to the terminal (2 pixels per row via half
+            // blocks), capped to keep the Mode 7 inner loop comfortable.
+            let pw = (chunks[1].width as i32).clamp(40, 360);
+            let ph = ((chunks[1].height as i32) * 2).clamp(30, 220);
+            let cam = Camera::at(cam_pos, cam_angle, pw, ph);
+            let mut canvas = PixelCanvas::new(pw, ph);
             canvas.render_mode7(&track_pixels, &cam);
             canvas.render_item_boxes(&snap.item_boxes, &cam, snap.time);
             canvas.render_bananas(&snap.bananas, &cam);
-            canvas.render_shells(&snap.shells, &cam, snap.time);
+            canvas.render_shells(&display_shells, &cam, snap.time);
             canvas.render_pickup_bursts(&pickup_bursts, &cam, snap.time);
-            canvas.render_sprites(&snap.karts, &cam, snap.you, &lean_for);
+            canvas.render_sprites(&display_karts, &cam, snap.you, &lean_for, snap.time);
             // Lightning strike: bright white flash that fades over LIGHTNING_FLASH_SECS.
             // Drawn AFTER sprites but BEFORE HUD so the HUD stays readable.
             canvas.flash_overlay(snap.lightning_flash);
@@ -2044,9 +2304,11 @@ async fn run_app(
                     if let Some(icon) = slot_icon {
                         canvas.draw_item_slot(icon);
                     }
-                    canvas.draw_speed_bar(me.speed.abs(), 32.0);
+                    let shown_speed = me_display.map(|k| k.speed).unwrap_or(me.speed);
+                    canvas.draw_speed_bar(shown_speed.abs(), 32.0);
+                    canvas.draw_lap_times(&me.lap_times);
                 }
-                canvas.draw_minimap(&track, &snap.karts, snap.you, &snap.item_boxes, snap.time);
+                canvas.draw_minimap(&track, &display_karts, snap.you, &snap.item_boxes, snap.time);
             }
 
             // Race-state visuals drawn into the canvas (above everything else).
@@ -2069,10 +2331,10 @@ async fn run_app(
 
             // Text-heavy overlays still use ratatui (Clear + panel).
             match snap.race_state {
-                RaceState::Waiting => draw_lobby_overlay(frame, chunks[1], &snap),
+                RaceState::Waiting => draw_lobby_overlay(frame, chunks[1], &snap, &room),
                 RaceState::Finished => {
                     if let Some(results) = &snap.results {
-                        draw_results_overlay(frame, chunks[1], results);
+                        draw_results_overlay(frame, chunks[1], results, snap.best_lap.as_ref());
                     }
                 }
                 _ => {}
@@ -2090,8 +2352,487 @@ async fn run_app(
     Ok(())
 }
 
-fn setup_terminal() -> Result<Terminal<ratatui::backend::CrosstermBackend<Stdout>>> {
+// -------- Practice mode: offline time trial against your best ghost --------
+//
+// No server needed — the shared physics step runs locally at frame rate. Your
+// best full run per circuit is recorded and saved under ~/.multiblex/, then
+// replayed as a translucent-white ghost kart to race against.
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct GhostFrame {
+    t: f32,
+    x: f32,
+    y: f32,
+    angle: f32,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct GhostRun {
+    track: String,
+    total_time: f32,
+    frames: Vec<GhostFrame>,
+}
+
+fn ghost_path(track: TrackId) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let dir = std::path::Path::new(&home).join(".multiblex");
+    let _ = std::fs::create_dir_all(&dir);
+    let slug = match track {
+        TrackId::Stadium => "stadium",
+        TrackId::GrandPrix => "grand-prix",
+    };
+    dir.join(format!("ghost-{slug}.json"))
+}
+
+fn load_ghost(track: TrackId) -> Option<GhostRun> {
+    let s = std::fs::read_to_string(ghost_path(track)).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+fn save_ghost(track: TrackId, g: &GhostRun) {
+    if let Ok(s) = serde_json::to_string(g) {
+        let _ = std::fs::write(ghost_path(track), s);
+    }
+}
+
+/// Interpolated ghost pose at race time `t`; None once the ghost is long done.
+fn ghost_pose(g: &GhostRun, t: f32) -> Option<(Vec2, f32)> {
+    let frames = &g.frames;
+    if frames.is_empty() || t > g.total_time + 1.0 {
+        return None;
+    }
+    let i = frames.partition_point(|f| f.t <= t);
+    if i == 0 {
+        let f = &frames[0];
+        return Some((Vec2::new(f.x, f.y), f.angle));
+    }
+    if i >= frames.len() {
+        let f = frames.last().unwrap();
+        return Some((Vec2::new(f.x, f.y), f.angle));
+    }
+    let a = &frames[i - 1];
+    let b = &frames[i];
+    let span = (b.t - a.t).max(1e-3);
+    let u = ((t - a.t) / span).clamp(0.0, 1.0);
+    Some((
+        Vec2::new(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u),
+        a.angle + wrap_pi(b.angle - a.angle) * u,
+    ))
+}
+
+fn blank_kart(id: u32, name: &str, color_idx: u8, pos: Vec2, angle: f32) -> Kart {
+    Kart {
+        id,
+        name: name.to_string(),
+        color_idx,
+        pos,
+        angle,
+        speed: 0.0,
+        lap: 0,
+        progress: 0.0,
+        finished: false,
+        place: 1,
+        is_bot: false,
+        boost: 0.0,
+        finish_time: None,
+        item: None,
+        spin: 0.0,
+        star: 0.0,
+        drift_dir: 0,
+        drift_charge: 0.0,
+        lap_times: Vec::new(),
+    }
+}
+
+fn practice_kart(name: &str, track: &Track) -> Kart {
+    let back = track.start_angle + std::f32::consts::PI;
+    let pos = Vec2::new(
+        track.start.x + back.cos() * 2.0,
+        track.start.y + back.sin() * 2.0,
+    );
+    let mut k = blank_kart(1, name, 0, pos, track.start_angle);
+    k.progress = initial_progress(track, pos);
+    k
+}
+
+fn draw_practice_lobby(frame: &mut Frame, area: Rect, track: TrackId, best: Option<f32>) {
+    let w = 56.min(area.width.saturating_sub(4));
+    let h = 9.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width - w) / 2;
+    let y = area.y + (area.height - h) / 2;
+    let r = Rect { x, y, width: w, height: h };
+    frame.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" T I M E   T R I A L ".bold())
+        .border_style(Style::default().fg(Color::Rgb(180, 140, 255)));
+    let inner = block.inner(r);
+    frame.render_widget(block, r);
+    let best_line = match best {
+        Some(t) => Line::from(vec![
+            Span::styled("  Ghost:    ", Style::default().fg(Color::Rgb(150, 150, 160))),
+            Span::styled(
+                fmt_time(t),
+                Style::default()
+                    .fg(Color::Rgb(252, 220, 60))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  (beat it!)").gray(),
+        ]),
+        None => Line::from("  Ghost:    none yet — set the first time!".gray()),
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Circuit:  ", Style::default().fg(Color::Rgb(150, 150, 160))),
+            Span::styled(
+                format!("◄ {} ►", track.display_name()),
+                Style::default()
+                    .fg(Color::Rgb(120, 220, 255))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   {} laps", track.laps()),
+                Style::default().fg(Color::Rgb(252, 220, 60)),
+            ),
+        ]),
+        best_line,
+        Line::from(""),
+        Line::from(" SPACE start    [ / ] change circuit".gray()),
+        Line::from(" ↑/W gas   ←/→ steer   X drift   R respawn   Q quit".gray()),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_practice_results(frame: &mut Frame, area: Rect, total: f32, new_best: bool, laps: &[f32]) {
+    let w = 50.min(area.width.saturating_sub(4));
+    let h = (laps.len() as u16 + 8).min(area.height.saturating_sub(4));
+    let x = area.x + (area.width - w) / 2;
+    let y = area.y + (area.height - h) / 2;
+    let r = Rect { x, y, width: w, height: h };
+    frame.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" R U N   C O M P L E T E ".bold())
+        .border_style(Style::default().fg(Color::Rgb(255, 220, 80)));
+    let inner = block.inner(r);
+    frame.render_widget(block, r);
+    let mut lines = vec![Line::from("")];
+    let best = laps.iter().copied().fold(f32::MAX, f32::min);
+    for (i, lt) in laps.iter().enumerate() {
+        let star = if (lt - best).abs() < 1e-4 { " ★" } else { "" };
+        lines.push(Line::from(format!("  lap {}   {}{}", i + 1, fmt_time(*lt), star)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  TOTAL   {}{}",
+            fmt_time(total),
+            if new_best { "   NEW GHOST!" } else { "" }
+        ),
+        Style::default()
+            .fg(if new_best {
+                Color::Rgb(120, 255, 130)
+            } else {
+                Color::Rgb(245, 245, 250)
+            })
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from("  SPACE back to track select".gray()));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+async fn run_practice(
+    mut terminal: Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    enhanced_keys: bool,
+    name: String,
+) -> Result<()> {
+    let mut input = Input::new(enhanced_keys);
+    let audio = Audio::try_new();
+
+    let mut track_id = TrackId::default();
+    let mut track = Track::from_id(track_id);
+    let mut track_pixels = build_track_pixels(&track);
+    let mut ghost = load_ghost(track_id);
+
+    let mut race_state = RaceState::Waiting;
+    let mut countdown = 0.0f32;
+    let mut elapsed = 0.0f32;
+    let mut me = practice_kart(&name, &track);
+    let mut recording: Vec<GhostFrame> = Vec::new();
+    let mut last_result: Option<(f32, bool)> = None;
+
+    let mut cam_angle = track.start_angle;
+    let mut prev_angle = me.angle;
+    let mut lean: f32 = 0.0;
+    let mut prev_lights = 0u32;
+    let mut went_racing = false;
+    let mut last_frame = Instant::now();
+
+    if let Some(a) = &audio {
+        a.music(true);
+    }
+
+    'outer: loop {
+        let since_frame = last_frame.elapsed();
+        if since_frame < Duration::from_millis(16) {
+            let _ = event::poll(Duration::from_millis(16) - since_frame)?;
+        }
+        let frame_dt = last_frame.elapsed().as_secs_f32().min(0.1);
+        last_frame = Instant::now();
+
+        while event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(key) => match key.kind {
+                    KeyEventKind::Press | KeyEventKind::Repeat => match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break 'outer,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break 'outer
+                        }
+                        KeyCode::Char(' ') => match race_state {
+                            RaceState::Waiting => {
+                                me = practice_kart(&name, &track);
+                                recording.clear();
+                                elapsed = 0.0;
+                                countdown = COUNTDOWN_SECS;
+                                prev_lights = 0;
+                                went_racing = false;
+                                race_state = RaceState::Countdown;
+                            }
+                            RaceState::Finished => {
+                                race_state = RaceState::Waiting;
+                                me = practice_kart(&name, &track);
+                            }
+                            _ => {}
+                        },
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            if race_state == RaceState::Racing && !me.finished {
+                                let s = me.progress.rem_euclid(track.total_length());
+                                me.pos = track.point_at(s);
+                                me.angle = track.forward_at(s);
+                                me.speed = 0.0;
+                                me.spin = 0.0;
+                                me.boost = 0.0;
+                                me.drift_dir = 0;
+                                me.drift_charge = 0.0;
+                            }
+                        }
+                        KeyCode::Char('[') | KeyCode::Char(']') | KeyCode::Tab => {
+                            if race_state == RaceState::Waiting {
+                                track_id = if matches!(key.code, KeyCode::Char('[')) {
+                                    track_id.prev()
+                                } else {
+                                    track_id.next()
+                                };
+                                track = Track::from_id(track_id);
+                                track_pixels = build_track_pixels(&track);
+                                ghost = load_ghost(track_id);
+                                me = practice_kart(&name, &track);
+                                cam_angle = track.start_angle;
+                            }
+                        }
+                        other => input.on_key(other, key.kind),
+                    },
+                    KeyEventKind::Release => input.on_key(key.code, key.kind),
+                },
+                Event::Resize(_, _) => {
+                    terminal.clear()?;
+                }
+                _ => {}
+            }
+        }
+
+        // --- Local simulation (the same shared physics the server runs). ---
+        match race_state {
+            RaceState::Waiting => {}
+            RaceState::Countdown => {
+                countdown -= frame_dt;
+                if let Some(a) = &audio {
+                    let lights = traffic_lights_for(countdown.max(0.0));
+                    if lights > prev_lights {
+                        a.traffic_click();
+                        prev_lights = lights;
+                    }
+                }
+                if countdown <= 0.0 {
+                    race_state = RaceState::Racing;
+                    countdown = 0.0;
+                    elapsed = 0.0;
+                }
+            }
+            RaceState::Racing => {
+                if !went_racing {
+                    went_racing = true;
+                    if let Some(a) = &audio {
+                        a.traffic_go();
+                    }
+                }
+                elapsed += frame_dt;
+                let ctx = StepCtx {
+                    track: &track,
+                    dt: frame_dt,
+                    race_started: true,
+                    external_steering: false,
+                };
+                step_kart(&mut me, &input.snapshot(), &ctx);
+                if recording.last().map_or(true, |f| elapsed - f.t >= 0.05) {
+                    recording.push(GhostFrame {
+                        t: elapsed,
+                        x: me.pos.x,
+                        y: me.pos.y,
+                        angle: me.angle,
+                    });
+                }
+                if update_progress(&mut me, &track).is_some() {
+                    let lap_start: f32 = me.lap_times.iter().sum();
+                    me.lap_times.push(elapsed - lap_start);
+                    if me.lap >= track.laps {
+                        me.finished = true;
+                        me.finish_time = Some(elapsed);
+                        let new_best = ghost.as_ref().map_or(true, |g| elapsed < g.total_time);
+                        if new_best {
+                            let run = GhostRun {
+                                track: track.name.to_string(),
+                                total_time: elapsed,
+                                frames: std::mem::take(&mut recording),
+                            };
+                            save_ghost(track_id, &run);
+                            ghost = Some(run);
+                        }
+                        last_result = Some((elapsed, new_best));
+                        race_state = RaceState::Finished;
+                        if let Some(a) = &audio {
+                            if new_best {
+                                a.victory_fanfare();
+                            } else {
+                                a.finish_sting();
+                            }
+                        }
+                    }
+                }
+            }
+            RaceState::Finished => {}
+        }
+
+        // Sprite lean + engine/screech/grass audio for the local kart.
+        {
+            let delta = wrap_pi(me.angle - prev_angle);
+            let omega = delta / frame_dt.max(1e-3);
+            lean = lean * 0.55 + omega * 0.45;
+            prev_angle = me.angle;
+        }
+        if let Some(a) = &audio {
+            let driving = race_state == RaceState::Racing && !me.finished;
+            a.set_engine(me.speed.abs(), driving);
+            let screech = if driving && me.speed.abs() > 14.0 {
+                ((lean.abs() - 0.9) * 0.55).clamp(0.0, 0.9)
+            } else {
+                0.0
+            };
+            a.set_screech(screech);
+            let on_grass = track.surface(me.pos) == Surface::Grass;
+            let grass = if driving && on_grass && me.speed.abs() > 4.0 {
+                ((me.speed.abs() - 4.0) / 12.0).clamp(0.0, 0.85)
+            } else {
+                0.0
+            };
+            a.set_grass(grass);
+        }
+
+        // Display karts: me + the ghost replay.
+        let mut karts = vec![me.clone()];
+        if matches!(race_state, RaceState::Racing | RaceState::Countdown) {
+            if let Some(g) = &ghost {
+                let t = if race_state == RaceState::Racing { elapsed } else { 0.0 };
+                if let Some((pos, angle)) = ghost_pose(g, t) {
+                    karts.push(blank_kart(999, "GHOST", 7, pos, angle));
+                }
+            }
+        }
+        let mut lean_for: HashMap<u32, f32> = HashMap::new();
+        lean_for.insert(me.id, lean);
+
+        // Smoothed chase camera (same feel as online).
+        let kaq = 1.0 - (-frame_dt * 9.0).exp();
+        cam_angle += wrap_pi(me.angle - cam_angle) * kaq;
+        let chase_dist = 5.5 + me.speed.abs() * 0.035;
+        let cam_pos = Vec2::new(
+            me.pos.x - chase_dist * cam_angle.cos(),
+            me.pos.y - chase_dist * cam_angle.sin(),
+        );
+
+        let total_time = elapsed;
+        terminal.draw(|frame| {
+            let area = frame.area();
+            if area.width < 60 || area.height < 18 {
+                draw_too_small(frame, area);
+                return;
+            }
+            let chunks = Layout::default()
+                .direction(ratatui::layout::Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(0)])
+                .split(area);
+
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" M U L T I B L E X  —  TIME TRIAL ".bold())
+                .border_style(Style::default().fg(Color::Rgb(180, 140, 255)));
+            frame.render_widget(block, chunks[0]);
+
+            let pw = (chunks[1].width as i32).clamp(40, 360);
+            let ph = ((chunks[1].height as i32) * 2).clamp(30, 220);
+            let cam = Camera::at(cam_pos, cam_angle, pw, ph);
+            let mut canvas = PixelCanvas::new(pw, ph);
+            canvas.render_mode7(&track_pixels, &cam);
+            canvas.render_sprites(&karts, &cam, Some(me.id), &lean_for, total_time);
+
+            match race_state {
+                RaceState::Countdown => {
+                    let lights = traffic_lights_for(countdown);
+                    canvas.draw_traffic_light(lights, false, 0.0);
+                }
+                RaceState::Racing => {
+                    if total_time < 0.7 {
+                        canvas.draw_traffic_light(3, true, total_time);
+                    }
+                    let lap_display = (me.lap + 1).min(track.laps);
+                    canvas.draw_lap_banner(lap_display, track.laps);
+                    canvas.draw_time_banner(total_time);
+                    canvas.draw_lap_times(&me.lap_times);
+                    canvas.draw_speed_bar(me.speed.abs(), 32.0);
+                    canvas.draw_minimap(&track, &karts, Some(me.id), &[], total_time);
+                }
+                RaceState::Waiting => canvas.draw_title_logo(),
+                RaceState::Finished => {}
+            }
+
+            frame.render_widget(&canvas, chunks[1]);
+
+            match race_state {
+                RaceState::Waiting => {
+                    let best = ghost.as_ref().map(|g| g.total_time);
+                    draw_practice_lobby(frame, chunks[1], track_id, best);
+                }
+                RaceState::Finished => {
+                    if let Some((total, new_best)) = last_result {
+                        draw_practice_results(frame, chunks[1], total, new_best, &me.lap_times);
+                    }
+                }
+                _ => {}
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Returns the terminal plus whether real key press/release reporting is on.
+fn setup_terminal() -> Result<(Terminal<ratatui::backend::CrosstermBackend<Stdout>>, bool)> {
+    use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
     crossterm::terminal::enable_raw_mode()?;
+    // Must be queried while in raw mode. Kitty, WezTerm, foot, Ghostty and
+    // recent iTerm2 support it; everywhere else we fall back to repeat-timing.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     let mut out = stdout();
     crossterm::execute!(
         out,
@@ -2099,13 +2840,25 @@ fn setup_terminal() -> Result<Terminal<ratatui::backend::CrosstermBackend<Stdout
         crossterm::event::EnableMouseCapture,
         crossterm::cursor::Hide
     )?;
+    if enhanced {
+        crossterm::execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+        )?;
+    }
+    KEYBOARD_ENHANCED.store(enhanced, std::sync::atomic::Ordering::Relaxed);
     let backend = ratatui::backend::CrosstermBackend::new(out);
-    Terminal::new(backend).map_err(|e| anyhow!(e))
+    Terminal::new(backend)
+        .map(|t| (t, enhanced))
+        .map_err(|e| anyhow!(e))
 }
 
 fn restore_terminal() -> Result<()> {
-    crossterm::terminal::disable_raw_mode()?;
     let mut out = stdout();
+    if KEYBOARD_ENHANCED.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(
         out,
         crossterm::event::DisableMouseCapture,
@@ -2124,25 +2877,43 @@ fn install_panic_hook() {
     }));
 }
 
-fn parse_args() -> (String, String) {
+struct Args {
+    server: String,
+    name: String,
+    room: String,
+    practice: bool,
+}
+
+fn parse_args() -> Args {
     let mut args = std::env::args().skip(1);
-    let mut server = "127.0.0.1:4321".to_string();
-    let mut name = whoami_short();
+    let mut parsed = Args {
+        server: "127.0.0.1:4321".to_string(),
+        name: whoami_short(),
+        room: String::new(),
+        practice: false,
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--server" | "-s" => {
                 if let Some(v) = args.next() {
-                    server = v;
+                    parsed.server = v;
                 }
             }
             "--name" | "-n" => {
                 if let Some(v) = args.next() {
-                    name = v;
+                    parsed.name = v;
                 }
             }
+            "--room" | "-r" => {
+                if let Some(v) = args.next() {
+                    parsed.room = v;
+                }
+            }
+            "--practice" | "-p" => parsed.practice = true,
             "--help" | "-h" => {
                 eprintln!("multiblex — terminal kart racing");
-                eprintln!("usage: multiblex [--server host:port] [--name racer]");
+                eprintln!("usage: multiblex [--server host:port] [--name racer] [--room code]");
+                eprintln!("       multiblex --practice    offline time trial vs your ghost");
                 std::process::exit(0);
             }
             other => {
@@ -2151,7 +2922,7 @@ fn parse_args() -> (String, String) {
             }
         }
     }
-    (server, name)
+    parsed
 }
 
 fn whoami_short() -> String {
@@ -2165,20 +2936,17 @@ fn whoami_short() -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (server, name) = parse_args();
+    let args = parse_args();
     install_panic_hook();
-    let terminal = setup_terminal()?;
-    let result = run_app(terminal, server, name).await;
+    let (terminal, enhanced) = setup_terminal()?;
+    let result = if args.practice {
+        run_practice(terminal, enhanced, args.name).await
+    } else {
+        run_app(terminal, enhanced, args.server, args.name, args.room).await
+    };
     restore_terminal()?;
     if let Err(e) = &result {
         eprintln!("error: {e:#}");
     }
-    let _ = HashMap::<u8, u8>::new(); // keep std::collections used (harmless)
     result
-}
-
-// Stash some items kept for future use.
-#[allow(dead_code)]
-fn _used() {
-    let _ = (color_for(0), TICK_DT, COUNTDOWN_SECS);
 }

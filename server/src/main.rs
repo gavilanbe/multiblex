@@ -145,7 +145,6 @@ fn make_kart(id: u32, color_idx: u8, slot_idx: u32, name: String, is_bot: bool, 
         track.start.x + back.cos() * depth + perp.cos() * side,
         track.start.y + back.sin() * depth + perp.sin() * side,
     );
-    let (_, along) = track.info(pos);
     Kart {
         id,
         name,
@@ -154,7 +153,7 @@ fn make_kart(id: u32, color_idx: u8, slot_idx: u32, name: String, is_bot: bool, 
         angle: track.start_angle,
         speed: 0.0,
         lap: 0,
-        progress: along,
+        progress: initial_progress(track, pos),
         finished: false,
         place: 0,
         is_bot,

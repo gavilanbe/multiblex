@@ -728,6 +728,19 @@ pub fn step_kart(k: &mut Kart, input: &InputState, ctx: &StepCtx) {
     }
 }
 
+/// Cumulative progress for a kart placed at `pos` before the race: karts on
+/// the starting grid sit just *behind* the line, which projects to an
+/// arc-length near `total`. Mapping that to a small negative progress means
+/// the first start-line crossing does NOT count as a completed lap.
+pub fn initial_progress(track: &Track, pos: Vec2) -> f32 {
+    let (_, along) = track.info(pos);
+    if along > track.total_length() / 2.0 {
+        along - track.total_length()
+    } else {
+        along
+    }
+}
+
 /// Re-project the kart onto the centerline and advance cumulative progress.
 /// Returns `Some(lap)` when a start-line crossing bumped the lap counter.
 /// The per-tick jump limit stops infield shortcuts from teleporting progress.
